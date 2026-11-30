@@ -46,7 +46,7 @@ sesnap -u <URL> -o /tmp/screenshot.png [options]
 | `-o` | `--output` | *(required)* | Output file path (auto-numbered with multiple URLs: `_001.png`, `_002.png`, …) |
 | `-q` | `--query` | `""` | CSS selector – screenshot the first matching element |
 | `-p` | `--profile` | `""` | Dedicated Chrome user-data directory; created if missing and reused on later runs |
-| `-l` | `--login` | — | Open a login URL in visible Chrome; repeat for multiple URLs. Capture waits for Enter |
+| `-l` | `--login` | — | Open a login URL in visible Chrome; repeat for multiple URLs. Optional `URL;javascript:CODE` runs when the page opens |
 | `-w` | `--wait` | `3` | Wait seconds after navigation before capturing |
 | `-W` | `--width` | `1280` | Viewport width |
 | `-H` | `--height` | `860` | Viewport height |
@@ -171,6 +171,14 @@ Both screenshot tools accept `crop_by_text` and `crop_options` with the same sem
 `-p` now uses a dedicated [Chrome user-data directory](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md) directly. Choose a new or empty directory; sesnap initializes it and reuses it on later runs. Do not pass your everyday Chrome profile or an old cache. `-r` and `SESNAP_CACHE_DIR` are no longer used. Without `-p`, Chrome uses a temporary profile.
 
 `-l` opens each login URL in its own tab before any `-u` capture starts. Finish signing in on all tabs, then press Enter in the terminal. sesnap does not detect login success. Chrome stays visible for that run; rerun with `-l` if the session expires. `-l` is CLI-only; to use the saved session in MCP, start the server with `-p` pointing to the same dedicated directory.
+
+Append `;javascript:CODE` to fill or submit a login form as soon as the page opens. Each script runs once, before the Enter prompt. A returned Promise must settle within the `-t` timeout; a script error stops the run. Complete any remaining steps, such as MFA, before pressing Enter. Only run scripts you trust, and do not put real passwords on the command line: they can appear in shell history and process arguments.
+
+```bash
+sesnap -p "$HOME/.sesnap/work" \
+  -l 'https://example.com/login;javascript:document.querySelector("#sign-in").click()' \
+  -u https://example.com/dashboard -o /tmp/dashboard.png
+```
 
 Only one sesnap process may use a dedicated directory at a time. After forced termination, remove its `.sesnap.lock` directory only after confirming the previous sesnap and Chrome processes exited. Never delete Chrome's `Singleton*` locks.
 

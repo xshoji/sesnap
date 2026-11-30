@@ -61,12 +61,13 @@ const (
 	cropOptionHelp       = "Semicolon-separated options for cropping by text: height=200;border=1;highlight=1;ignoreindex=1,2,3 (height in CSS pixels, 0 uses the default margin; border and highlight: 0 or 1; ignoreindex skips 1-based matches)"
 	// maxPhysicalDim is Chrome's GPU texture limit in physical pixels.
 	// The actual CSS pixel limit depends on deviceScaleFactor.
-	maxPhysicalDim    int64 = 16384
-	cleanupTimeout          = 10 * time.Second
-	navigationTimeout       = 10 * time.Second
-	captureTimeout          = 60 * time.Second
-	clickDelay              = 500 * time.Millisecond
-	maxWaitSeconds          = int64(math.MaxInt64 / int64(time.Second))
+	maxPhysicalDim       int64 = 16384
+	cleanupTimeout             = 10 * time.Second
+	navigationTimeout          = 10 * time.Second
+	captureTimeout             = 60 * time.Second
+	clickDelay                 = 500 * time.Millisecond
+	maxWaitSeconds             = int64(math.MaxInt64 / int64(time.Second))
+	loginScriptSeparator       = ";javascript:"
 )
 
 var (
@@ -267,7 +268,7 @@ func (p captureParams) validate() error {
 
 func init() {
 	defineFlagSlice("u", "url", Req+"URL (can be specified multiple times, e.g. -u \"https://xxxx/\" -u \"https://yyyy/\")", &urls)
-	defineFlagSlice("l", "login", "Open a URL for manual login before capture; repeat for multiple URLs. Press Enter to start capture", &loginURLs)
+	defineFlagSlice("l", "login", "Open a login URL; repeat for multiple URLs. Optional URL;javascript:CODE runs when the page opens. Press Enter to capture", &loginURLs)
 	defineFlagSlice("C", "chrome-flag", "Extra Chrome flag as key=value (can be specified multiple times, e.g. -C \"lang=ja\" -C \"disable-extensions\").", &chromeFlags)
 	defineFlagSlice("c", "click", "Click the first matching element before capture; repeat to click selectors in order (e.g. -c .menu-button -c .menu-item)", &clickSelectors)
 	flag.Usage = customUsage(commandDescription)
@@ -315,11 +316,17 @@ func run(ctx context.Context) error {
 	if *arguments.mcpMode && len(loginURLs) != 0 {
 		return fmt.Errorf("--login is only available in CLI mode")
 	}
+	logins := make([]loginPage, len(loginURLs))
 	for i, raw := range loginURLs {
-		u, err := url.Parse(raw)
+		address, script, hasScript := strings.Cut(raw, loginScriptSeparator)
+		u, err := url.Parse(address)
 		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return fmt.Errorf("login URL %d must be an absolute HTTP(S) URL", i+1)
 		}
+		if hasScript && strings.TrimSpace(script) == "" {
+			return fmt.Errorf("login script %d must not be empty", i+1)
+		}
+		logins[i] = loginPage{address, script}
 	}
 	if !*arguments.mcpMode {
 		if len(urls) == 0 || strings.TrimSpace(*arguments.outputPath) == "" {
@@ -355,8 +362,8 @@ func run(ctx context.Context) error {
 		return runMCPServer(ctx, browserCtx, sem)
 	}
 	logSettings(profileDir)
-	if len(loginURLs) != 0 {
-		if err := loginBeforeCapture(ctx, browserCtx); err != nil {
+	if len(logins) != 0 {
+		if err := loginBeforeCapture(ctx, browserCtx, logins, params.timeout); err != nil {
 			return err
 		}
 	}
@@ -386,19 +393,38 @@ func run(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-func loginBeforeCapture(ctx, browserCtx context.Context) error {
-	for i, u := range loginURLs {
+type loginPage struct {
+	url    string
+	script string
+}
+
+func loginBeforeCapture(ctx, browserCtx context.Context, logins []loginPage, timeout time.Duration) error {
+	for i, login := range logins {
 		tab, closeTab := chromedp.NewContext(browserCtx)
 		defer closeTab()
-		navCtx, cancel := context.WithTimeout(tab, navigationTimeout)
-		stop := context.AfterFunc(ctx, cancel)
-		err := chromedp.Run(navCtx, chromedp.ActionFunc(func(ctx context.Context) error {
-			return navigate(ctx, u)
+		stop := context.AfterFunc(ctx, closeTab)
+		defer stop()
+		// The first Run binds CDP events to this context until the tab closes.
+		timer := time.AfterFunc(navigationTimeout, closeTab)
+		err := chromedp.Run(tab, chromedp.ActionFunc(func(ctx context.Context) error {
+			return navigate(ctx, login.url)
 		}))
-		stop()
-		cancel()
+		if !timer.Stop() {
+			return fmt.Errorf("open login URL %d: %w", i+1, context.DeadlineExceeded)
+		}
 		if err != nil {
 			return fmt.Errorf("open login URL %d: %w", i+1, err)
+		}
+		if login.script == "" {
+			continue
+		}
+		scriptCtx, cancel := context.WithTimeout(tab, timeout)
+		err = chromedp.Run(scriptCtx, chromedp.Evaluate(login.script, nil, func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams {
+			return p.WithAwaitPromise(true)
+		}))
+		cancel()
+		if err != nil {
+			return fmt.Errorf("login script %d: %w", i+1, err)
 		}
 	}
 

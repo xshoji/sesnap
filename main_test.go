@@ -744,12 +744,24 @@ func TestE2E_SelectorEscaping(t *testing.T) {
 func TestE2E_LoginProfile(t *testing.T) {
 	skipUnlessE2E(t)
 	logins := make(chan string, 4)
+	submissions := make(chan bool, 2)
 	captures := make(chan bool, 3)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/first", "/second":
-			http.SetCookie(w, &http.Cookie{Name: r.URL.Path[1:], Value: "signed-in", Path: "/", HttpOnly: true})
+			if r.URL.Path == "/second" {
+				http.SetCookie(w, &http.Cookie{Name: "second", Value: "signed-in", Path: "/", HttpOnly: true})
+			}
 			logins <- r.URL.Path
+			if r.URL.Path == "/first" {
+				fmt.Fprint(w, `<html><body><form action="/post-login" method="post">
+					<input name="id"><input name="password" type="password"><button>Sign in</button>
+				</form></body></html>`)
+				return
+			}
+		case "/post-login":
+			submissions <- r.Method == http.MethodPost && r.PostFormValue("id") == "test-user" && r.PostFormValue("password") == "test-password"
+			http.SetCookie(w, &http.Cookie{Name: "first", Value: "signed-in", Path: "/", HttpOnly: true})
 		case "/capture":
 			first, e1 := r.Cookie("first")
 			second, e2 := r.Cookie("second")
@@ -779,7 +791,14 @@ func TestE2E_LoginProfile(t *testing.T) {
 		os.Stdin = reader
 		output := filepath.Join(dir, "interactive.png")
 		setOutputPath(output)
-		loginURLs = stringSlice{srv.URL + "/first", srv.URL + "/second"}
+		// Multiple statements and a delayed Promise distinguish parsing and waiting failures.
+		loginURLs = stringSlice{srv.URL + `/first;javascript:(async () => {
+			if (location.pathname !== "/first") throw Error("wrong tab");
+			await new Promise(resolve => setTimeout(resolve, 500));
+			document.querySelector("[name=id]").value = "test-user";
+			document.querySelector("[name=password]").value = "test-password";
+			document.querySelector("button").click();
+		})()`, srv.URL + "/second"}
 		done := make(chan error, 1)
 		go func() { done <- run(ctx) }()
 		for _, want := range []string{"/first", "/second"} {
@@ -796,6 +815,20 @@ func TestE2E_LoginProfile(t *testing.T) {
 				<-done
 				t.Fatal(ctx.Err())
 			}
+		}
+		select {
+		case ok := <-submissions:
+			if !ok {
+				cancel()
+				<-done
+				t.Fatal("login form submitted incorrect fields")
+			}
+		case err := <-done:
+			t.Fatalf("exited before login submission: %v", err)
+		case <-time.After(5 * time.Second):
+			cancel()
+			<-done
+			t.Fatal("login form was not submitted before Enter")
 		}
 		_, writeErr := writer.WriteString(input)
 		writer.Close()
