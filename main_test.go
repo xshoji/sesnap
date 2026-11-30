@@ -888,6 +888,48 @@ func TestE2E_SelectorEscaping(t *testing.T) {
 	}
 }
 
+func TestE2E_CopiedProfileSession(t *testing.T) {
+	skipUnlessE2E(t)
+	const cookieName, cookieValue = "sesnap_session", "signed-in"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: cookieValue, Path: "/"})
+		}
+		w.Write([]byte("<html><body>Session fixture</body></html>"))
+	}))
+	defer srv.Close()
+
+	oldArgs, oldFlags := arguments, chromeFlags
+	t.Cleanup(func() { arguments, chromeFlags = oldArgs, oldFlags })
+	chromeFlags = nil
+	root := t.TempDir()
+	t.Setenv("TMPDIR", root)
+	setProfileDir(filepath.Join(root, "Default"))
+	setReUseProfile(false)
+
+	seed, closeSeed := newBrowserContext(root)
+	defer closeSeed()
+	if err := chromedp.Run(seed, chromedp.Navigate(srv.URL+"/login")); err != nil {
+		t.Fatal(err)
+	}
+	closeSeed()
+
+	cache, err := setupProfileCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupProfileCache(cache)
+	ctx, shutdown := newBrowserContext(cache)
+	defer shutdown()
+	var cookie string
+	if err := chromedp.Run(ctx, chromedp.Navigate(srv.URL), chromedp.Evaluate(`document.cookie`, &cookie)); err != nil {
+		t.Fatal(err)
+	}
+	if want := cookieName + "=" + cookieValue; cookie != want {
+		t.Fatalf("copied profile cookie = %q, want %q", cookie, want)
+	}
+}
+
 func TestE2E_CLIProfileCleanup(t *testing.T) {
 	skipUnlessE2E(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -517,6 +517,7 @@ func newBrowserContext(userDataDir string) (context.Context, func()) {
 		opts = append(opts,
 			chromedp.Flag("user-data-dir", userDataDir),
 			chromedp.Flag("profile-directory", profileName),
+			chromedp.Flag("restore-last-session", true), // Keep session cookies from the copied profile.
 			chromedp.Flag("use-mock-keychain", false),
 			chromedp.Flag("password-store", "keychain"),
 		)
