@@ -3,7 +3,7 @@
 A CLI and MCP screenshot tool powered by [chromedp](https://github.com/chromedp/chromedp). Only Chrome is required at runtime.
 
 - Capture multiple URLs in parallel within one Chrome process.
-- Use logged-in Chrome profiles without locking your running browser.
+- Log in manually before capture and reuse a dedicated Chrome profile.
 - Capture viewports, full pages, or elements, with optional interactions and a browser-style address bar.
 
 <img width="50%" height="50%" alt="Browser-style address bar sample" src="https://github.com/user-attachments/assets/b05a3711-92b4-4e00-bfca-e96cca693d67"/>
@@ -45,7 +45,8 @@ sesnap -u <URL> -o /tmp/screenshot.png [options]
 | `-u` | `--url` | *(required)* | URL to capture (can be specified multiple times) |
 | `-o` | `--output` | *(required)* | Output file path (auto-numbered with multiple URLs: `_001.png`, `_002.png`, …) |
 | `-q` | `--query` | `""` | CSS selector – screenshot the first matching element |
-| `-p` | `--profile` | `""` | Chrome profile directory to copy and cache |
+| `-p` | `--profile` | `""` | Dedicated Chrome user-data directory; created if missing and reused on later runs |
+| `-l` | `--login` | — | Open a login URL in visible Chrome; repeat for multiple URLs. Capture waits for Enter |
 | `-w` | `--wait` | `3` | Wait seconds after navigation before capturing |
 | `-W` | `--width` | `1280` | Viewport width |
 | `-H` | `--height` | `860` | Viewport height |
@@ -59,7 +60,6 @@ sesnap -u <URL> -o /tmp/screenshot.png [options]
 | `-O` | `--crop-options` | — | Semicolon-separated crop options, e.g. `height=200;border=1;highlight=1` |
 | `-d` | `--debug` | `false` | Enable debug mode |
 | `-n` | `--no-headless` | `false` | Disable headless mode (show browser window) |
-| `-r` | `--reuse` | `false` | Reuse cached profile (do not delete after execution) |
 | `-j` | `--parallel` | `NumCPU` | Max number of parallel tabs for screenshot capture |
 | `-S` | `--sequential-per-domain` | `false` | Capture URLs with the same hostname sequentially in input order; different hostnames remain parallel |
 | `-t` | `--timeout` | `60` | Timeout seconds per URL, including navigation and interactions |
@@ -85,10 +85,14 @@ sesnap -u="https://www.yahoo.co.jp/" -u="https://www.google.com/" -o=/tmp/sites.
 sesnap -S -j=4 -u="https://example.com/dashboard" \
   -u="https://other.example.org/" -u="https://example.com/settings" -o=/tmp/sites.png
 
-# With Chrome profile (for logged-in sessions)
-sesnap -u="https://example.com/dashboard" \
-  -p="/Users/you/Library/Application Support/Google/Chrome/Default" \
-  -r -o=/tmp/dashboard.png
+# Log in on both tabs, then press Enter in the terminal to capture
+sesnap -p "$HOME/.sesnap/work" \
+  -l https://example.com/login -l https://other.example.org/login \
+  -u https://example.com/dashboard -u https://other.example.org/settings \
+  -o /tmp/dashboard.png
+
+# Later: omit -l to capture headlessly with the saved session
+sesnap -p "$HOME/.sesnap/work" -u https://example.com/dashboard -o /tmp/dashboard.png
 
 # Custom Chrome flags
 sesnap -u="https://example.com/" -C="lang=ja" -C="disable-extensions" -o=/tmp/example.png
@@ -147,7 +151,6 @@ Run `sesnap --mcp` as an [MCP](https://modelcontextprotocol.io) server over stdi
 |------|-------------|
 | `screenshot` | Return base64 images (PNG by default; supports `format: "jpeg"`) |
 | `screenshot_to_file` | Save images and return file paths |
-| `list_profiles` | List available Chrome profile directories |
 
 Screenshot request example:
 
@@ -165,16 +168,11 @@ Both screenshot tools accept `crop_by_text` and `crop_options` with the same sem
 
 ### Chrome Profiles
 
-`-p` copies a [Chrome profile](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md) without modifying the original.
+`-p` now uses a dedicated [Chrome user-data directory](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md) directly. Choose a new or empty directory; sesnap initializes it and reuses it on later runs. Do not pass your everyday Chrome profile or an old cache. `-r` and `SESNAP_CACHE_DIR` are no longer used. Without `-p`, Chrome uses a temporary profile.
 
-- **Without `-r`**: use a fresh temporary copy and delete it after execution. On success, also delete any persistent cache for the same source profile, so the next `-r` run copies the current source profile.
-- **With `-r`**: reuse a persistent copy under `~/.sesnap/`. Set `SESNAP_CACHE_DIR` to override this directory.
+`-l` opens each login URL in its own tab before any `-u` capture starts. Finish signing in on all tabs, then press Enter in the terminal. sesnap does not detect login success. Chrome stays visible for that run; rerun with `-l` if the session expires. `-l` is CLI-only; to use the saved session in MCP, start the server with `-p` pointing to the same dedicated directory.
 
-Failed or canceled runs preserve the persistent cache. A cache with an existing sesnap lock is also preserved, with a log message. Caches for other source profiles are not affected.
-
-Concurrent use of the same persistent cache is rejected; omit `-r` for independent parallel processes. Cache deletion takes the same lock to avoid removing a cache in use. Chrome's `Singleton*` locks are never deleted by sesnap.
-
-After forced termination, a cache's `.lock` directory may remain. The error reports its path. Remove only that directory after confirming no sesnap process is using the cache.
+Only one sesnap process may use a dedicated directory at a time. After forced termination, remove its `.sesnap.lock` directory only after confirming the previous sesnap and Chrome processes exited. Never delete Chrome's `Singleton*` locks.
 
 ### Limitations
 

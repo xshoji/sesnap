@@ -1,9 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -29,12 +29,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/page"
 	cdpruntime "github.com/chromedp/cdproto/runtime"
-	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -72,8 +70,9 @@ const (
 )
 
 var (
-	commandDescription = "A fast, multi-page screenshot tool that requires only Chrome. Supports profile specification without locking your main browser.\n  Set SESNAP_CACHE_DIR to override the default profile cache directory (~/.sesnap).\n  Device scale factor can be changed via -C \"device-scale-factor=1.0\" (default: 2.0 Retina).\n  Custom DNS resolution via -C \"host-resolver-rules=MAP example.com 127.0.0.1\"."
+	commandDescription = "A fast, multi-page screenshot tool that requires only Chrome. Use -p for a dedicated profile and -l for manual login before capture.\n  Device scale factor can be changed via -C \"device-scale-factor=1.0\" (default: 2.0 Retina).\n  Custom DNS resolution via -C \"host-resolver-rules=MAP example.com 127.0.0.1\"."
 	urls               stringSlice
+	loginURLs          stringSlice
 	chromeFlags        stringSlice
 	clickSelectors     stringSlice
 	deviceScaleFactor  = 2.0
@@ -90,7 +89,6 @@ var (
 		showAddressBar      *bool
 		debug               *bool
 		noHeadless          *bool
-		reUseProfile        *bool
 		parallel            *int
 		mcpMode             *bool
 		timeoutSeconds      *int
@@ -101,7 +99,7 @@ var (
 	}{
 		defineFlagValue("o", "output" /*       */, "" /*               */, Req+"Output path of screenshot (with multiple URLs, auto-numbered: <base>_001.png, _002.png, ...)", flag.String, flag.StringVar),
 		defineFlagValue("q", "query" /*        */, "" /*               */, "Query selector. Screenshot the first matching element. ( e.g. -q=\".className#id\" )", flag.String, flag.StringVar),
-		defineFlagValue("p", "profile" /*      */, "" /*               */, "Chrome profile directory to copy. (e.g. -p=\"~/Library/Application Support/Google/Chrome/Default\").", flag.String, flag.StringVar),
+		defineFlagValue("p", "profile" /*      */, "" /*               */, "Dedicated Chrome user-data directory. Created if missing and reused on later runs", flag.String, flag.StringVar),
 		defineFlagValue("w", "wait" /*         */, defaultWait /*      */, "Wait seconds after page navigation before taking screenshot", flag.Int, flag.IntVar),
 		defineFlagValue("W", "width" /*        */, defaultWidth /*     */, "Viewport width (affects page layout, e.g. responsive design). Without -q, this is the output image width", flag.Int64, flag.Int64Var),
 		defineFlagValue("H", "height" /*       */, defaultHeight /*    */, "Viewport height (affects page layout, e.g. responsive design). Without -q, this is the output image height", flag.Int64, flag.Int64Var),
@@ -111,7 +109,6 @@ var (
 		defineFlagValue("b", "address-bar" /*  */, false /*            */, "Add browser-style address bar to the top of screenshot", flag.Bool, flag.BoolVar),
 		defineFlagValue("d", "debug" /*        */, false /*            */, "Enable debug mode", flag.Bool, flag.BoolVar),
 		defineFlagValue("n", "no-headless" /*  */, false /*            */, "Disable headless mode", flag.Bool, flag.BoolVar),
-		defineFlagValue("r", "reuse" /*        */, false /*            */, "Reuse cached profile (do not delete after execution)", flag.Bool, flag.BoolVar),
 		defineFlagValue("j", "parallel" /*     */, runtime.NumCPU() /* */, "Max number of parallel tabs for screenshot capture", flag.Int, flag.IntVar),
 		defineFlagValue("m", "mcp" /*          */, false /*            */, "Run as MCP (Model Context Protocol) server over stdio", flag.Bool, flag.BoolVar),
 		defineFlagValue("t", "timeout", int(captureTimeout/time.Second), "Timeout seconds per URL, including navigation and interactions", flag.Int, flag.IntVar),
@@ -270,6 +267,7 @@ func (p captureParams) validate() error {
 
 func init() {
 	defineFlagSlice("u", "url", Req+"URL (can be specified multiple times, e.g. -u \"https://xxxx/\" -u \"https://yyyy/\")", &urls)
+	defineFlagSlice("l", "login", "Open a URL for manual login before capture; repeat for multiple URLs. Press Enter to start capture", &loginURLs)
 	defineFlagSlice("C", "chrome-flag", "Extra Chrome flag as key=value (can be specified multiple times, e.g. -C \"lang=ja\" -C \"disable-extensions\").", &chromeFlags)
 	defineFlagSlice("c", "click", "Click the first matching element before capture; repeat to click selectors in order (e.g. -c .menu-button -c .menu-item)", &clickSelectors)
 	flag.Usage = customUsage(commandDescription)
@@ -290,7 +288,7 @@ func main() {
 }
 
 // run owns the browser and profile for both CLI and MCP execution.
-func run(ctx context.Context) (err error) {
+func run(ctx context.Context) error {
 	if *arguments.parallel < 1 {
 		return fmt.Errorf("parallel must be at least 1")
 	}
@@ -314,6 +312,15 @@ func run(ctx context.Context) (err error) {
 	if err := params.validate(); err != nil {
 		return err
 	}
+	if *arguments.mcpMode && len(loginURLs) != 0 {
+		return fmt.Errorf("--login is only available in CLI mode")
+	}
+	for i, raw := range loginURLs {
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("login URL %d must be an absolute HTTP(S) URL", i+1)
+		}
+	}
 	if !*arguments.mcpMode {
 		if len(urls) == 0 || strings.TrimSpace(*arguments.outputPath) == "" {
 			flag.Usage()
@@ -326,20 +333,15 @@ func run(ctx context.Context) (err error) {
 		}
 	}
 
-	profileCacheDir, err := setupProfileCache()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		cleanupProfileCache(profileCacheDir)
-		if err == nil && ctx.Err() == nil && profileCacheDir != "" && !*arguments.reUseProfile {
-			err = clearProfileCache()
-		}
-	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	browserCtx, shutdown := newBrowserContext(profileCacheDir)
+	profileDir, unlock, err := prepareProfile(*arguments.profileDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	browserCtx, shutdown := newBrowserContext(profileDir)
 	defer shutdown()
 	// Allocate on the root context; cancelling an allocation context kills Chrome.
 	if err := chromedp.Run(browserCtx); err != nil {
@@ -352,7 +354,12 @@ func run(ctx context.Context) (err error) {
 	if *arguments.mcpMode {
 		return runMCPServer(ctx, browserCtx, sem)
 	}
-	logSettings(profileCacheDir)
+	logSettings(profileDir)
+	if len(loginURLs) != 0 {
+		if err := loginBeforeCapture(ctx, browserCtx); err != nil {
+			return err
+		}
+	}
 	results := make(chan error, len(urls))
 	for _, group := range params.urlGroups(urls) {
 		go func() {
@@ -377,6 +384,42 @@ func run(ctx context.Context) (err error) {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func loginBeforeCapture(ctx, browserCtx context.Context) error {
+	for i, u := range loginURLs {
+		tab, closeTab := chromedp.NewContext(browserCtx)
+		defer closeTab()
+		navCtx, cancel := context.WithTimeout(tab, navigationTimeout)
+		stop := context.AfterFunc(ctx, cancel)
+		err := chromedp.Run(navCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+			return navigate(ctx, u)
+		}))
+		stop()
+		cancel()
+		if err != nil {
+			return fmt.Errorf("open login URL %d: %w", i+1, err)
+		}
+	}
+
+	fmt.Fprintln(os.Stderr, "Finish logging in on all Chrome tabs, then press Enter here to start capture.")
+	input := bufio.NewReader(os.Stdin)
+	entered := make(chan error, 1)
+	go func() {
+		_, err := input.ReadString('\n')
+		entered <- err
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-browserCtx.Done():
+		return fmt.Errorf("Chrome closed before login confirmation")
+	case err := <-entered:
+		if err != nil {
+			return fmt.Errorf("could not read Enter confirmation: %w", err)
+		}
+		return ctx.Err()
+	}
 }
 
 func saveImage(path string, buf []byte) error {
@@ -425,74 +468,48 @@ func outputPath(index int) string {
 	return fmt.Sprintf("%s_%03d%s", base, index+1, ext)
 }
 
-// setupProfileCache publishes only complete copies and locks reusable caches.
-func setupProfileCache() (cacheDir string, err error) {
-	if *arguments.profileDir == "" {
-		return "", nil
+// prepareProfile only opens directories initialized by sesnap or still empty.
+func prepareProfile(path string) (string, func(), error) {
+	if path == "" {
+		return "", func() {}, nil
 	}
-	source, err := filepath.Abs(*arguments.profileDir)
+	dir, err := filepath.Abs(path)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	source, err = filepath.EvalSymlinks(source)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", nil, fmt.Errorf("create profile directory: %w", err)
+	}
+	const lockName, markerName = ".sesnap.lock", ".sesnap-profile"
+	lock := filepath.Join(dir, lockName)
+	if err := os.Mkdir(lock, 0700); err != nil {
+		return "", nil, fmt.Errorf("lock profile (in use or stale lock): %w", err)
+	}
+	unlock := func() {
+		if err := os.Remove(lock); err != nil {
+			log.Printf("unlock profile: %v", err)
+		}
+	}
+	marker := filepath.Join(dir, markerName)
+	if info, err := os.Lstat(marker); err == nil && info.Mode().IsRegular() {
+		return dir, unlock, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err == nil && len(entries) != 1 {
+		err = fmt.Errorf("%s is not a sesnap profile; choose an empty or new directory", dir)
+	}
+	if err == nil {
+		err = os.WriteFile(marker, nil, 0600)
+	}
 	if err != nil {
-		return "", err
+		unlock()
+		return "", nil, err
 	}
-	*arguments.profileDir = source
-	profileName := filepath.Base(source)
-	root := ""
-	if *arguments.reUseProfile {
-		cacheDir, err = reusableProfilePath()
-		if err != nil {
-			return "", err
-		}
-		root = filepath.Dir(cacheDir)
-		if err := os.MkdirAll(root, 0700); err != nil {
-			return "", err
-		}
-		lockPath := cacheDir + ".lock"
-		// ponytail: crash locks require manual removal; never steal a live cache.
-		if err := os.Mkdir(lockPath, 0700); err != nil {
-			return "", fmt.Errorf("cannot lock profile cache %s (in use or stale lock): %w", lockPath, err)
-		}
-		defer func() {
-			if err != nil {
-				os.Remove(lockPath)
-			}
-		}()
-		info, statErr := os.Stat(filepath.Join(cacheDir, profileName))
-		if statErr == nil && info.IsDir() {
-			log.Printf("reuse cached profile: %s", cacheDir)
-			return cacheDir, nil
-		}
-		if !errors.Is(statErr, os.ErrNotExist) {
-			return "", fmt.Errorf("invalid cached profile: %v", statErr)
-		}
-	}
-	staging, err := os.MkdirTemp(root, "sesnap-userdata-")
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		if err != nil || *arguments.reUseProfile {
-			os.RemoveAll(staging)
-		}
-	}()
-	if err := os.CopyFS(filepath.Join(staging, profileName), os.DirFS(source)); err != nil {
-		return "", fmt.Errorf("copy profile: %w", err)
-	}
-	log.Printf("copied profile: %s -> %s", source, staging)
-	if *arguments.reUseProfile {
-		if err := os.Rename(staging, cacheDir); err != nil {
-			return "", err
-		}
-		return cacheDir, nil
-	}
-	return staging, nil
+	return dir, unlock, nil
 }
 
 // newBrowserContext creates a chromedp browser context with the configured options.
-// userDataDir is the profile cache directory returned by setupProfileCache (empty if no profile).
+// An empty userDataDir lets chromedp use a temporary profile.
 // Returns the context and a shutdown function that can be called multiple times safely.
 func newBrowserContext(userDataDir string) (context.Context, func()) {
 	opts := append(chromedp.DefaultExecAllocatorOptions[:],
@@ -513,14 +530,15 @@ func newBrowserContext(userDataDir string) (context.Context, func()) {
 	}
 
 	if userDataDir != "" {
-		profileName := filepath.Base(*arguments.profileDir)
 		opts = append(opts,
 			chromedp.Flag("user-data-dir", userDataDir),
-			chromedp.Flag("profile-directory", profileName),
-			chromedp.Flag("restore-last-session", true), // Keep session cookies from the copied profile.
+			chromedp.Flag("restore-last-session", true),
 			chromedp.Flag("use-mock-keychain", false),
 			chromedp.Flag("password-store", "keychain"),
 		)
+	}
+	if len(loginURLs) != 0 {
+		opts = append(opts, chromedp.Flag("headless", false))
 	}
 
 	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), opts...)
@@ -540,7 +558,7 @@ func newBrowserContext(userDataDir string) (context.Context, func()) {
 			closeCtx, closeCancel := context.WithTimeout(browserCtx, cleanupTimeout)
 			defer closeCancel()
 			if c := chromedp.FromContext(browserCtx); c.Browser != nil {
-				closeAllTargets(closeCtx)
+				// Quit with the root window open so Chrome can save session cookies.
 				if err := chromedp.Cancel(closeCtx); err != nil {
 					log.Printf("graceful browser close failed: %v", err)
 				}
@@ -1212,114 +1230,24 @@ func clampDim(v int64, scaleFactor float64) int64 {
 	return int64(min(float64(v), math.Floor(float64(maxPhysicalDim)/scaleFactor)))
 }
 
-// closeAllTargets closes all page targets via CDP so no tabs remain in the
-// session history. This prevents leftover tabs when reusing a profile with -r.
-func closeAllTargets(ctx context.Context) {
-	targets, err := chromedp.Targets(ctx)
-	if err != nil {
-		return
-	}
-	c := chromedp.FromContext(ctx)
-	if c == nil || c.Browser == nil {
-		return
-	}
-	for _, t := range targets {
-		if t.Type == "page" {
-			target.CloseTarget(t.TargetID).Do(cdp.WithExecutor(ctx, c.Browser))
-		}
-	}
-}
-
-// cleanupProfileCache releases reusable caches or deletes temporary copies.
-func cleanupProfileCache(cacheDir string) {
-	if cacheDir == "" {
-		return
-	}
-	if *arguments.reUseProfile {
-		if err := os.Remove(cacheDir + ".lock"); err != nil {
-			log.Printf("release profile cache: %v", err)
-		}
-		return
-	}
-	log.Printf("delete cached profile: %s", cacheDir)
-	if err := os.RemoveAll(cacheDir); err != nil {
-		log.Printf("failed to delete cached profile: %v", err)
-	}
-}
-
-// clearProfileCache leaves active or stale-locked caches untouched.
-func clearProfileCache() error {
-	cacheDir, err := reusableProfilePath()
-	if err != nil {
-		return err
-	}
-	if _, err := os.Stat(cacheDir); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("stat profile cache: %w", err)
-	}
-	lockPath := cacheDir + ".lock"
-	if err := os.Mkdir(lockPath, 0700); errors.Is(err, os.ErrExist) {
-		log.Printf("keep cached profile (in use or stale lock): %s", cacheDir)
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("lock profile cache for deletion: %w", err)
-	}
-	defer func() {
-		if err := os.Remove(lockPath); err != nil {
-			log.Printf("release profile cache: %v", err)
-		}
-	}()
-	log.Printf("delete persistent profile cache: %s", cacheDir)
-	if err := os.RemoveAll(cacheDir); err != nil {
-		return fmt.Errorf("delete persistent profile cache: %w", err)
-	}
-	return nil
-}
-
-func reusableProfilePath() (string, error) {
-	root, err := chromeProfileCacheRoot()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(root, fmt.Sprintf("userdata-%x", sha256.Sum256([]byte(*arguments.profileDir)))), nil
-}
-
-// chromeProfileCacheRoot returns the root directory for cached Chrome profiles.
-// Can be overridden by the SESNAP_CACHE_DIR environment variable.
-func chromeProfileCacheRoot() (string, error) {
-	if dir := os.Getenv("SESNAP_CACHE_DIR"); dir != "" {
-		return dir, nil
-	}
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(homeDir, ".sesnap"), nil
-}
-
-func logSettings(profileCacheDir string) {
+func logSettings(profileDir string) {
 	for i, u := range urls {
 		log.Printf("         url[%d]: %s", i, u)
 	}
 	log.Printf("          query: %s", *arguments.querySelector)
 	log.Printf("         output: %s", *arguments.outputPath)
-	log.Printf("    profile dir: %s", *arguments.profileDir)
+	log.Printf("    profile dir: %s", profileDir)
 	log.Printf("       viewport: %dx%d", *arguments.windowWidth, *arguments.windowHeight)
 	log.Printf("          hover: %s", *arguments.hoverSelector)
 	log.Printf("         clicks: %v", clickSelectors)
 	log.Printf("  expand-select: %s", *arguments.expandSelect)
 	log.Printf("   scale factor: %.1f", deviceScaleFactor)
 	log.Printf("full screenshot: %v", *arguments.fullScreenshot)
-	log.Printf("       headless: %v", !*arguments.noHeadless)
+	log.Printf("       headless: %v", !*arguments.noHeadless && len(loginURLs) == 0)
 	log.Printf("       parallel: %d", *arguments.parallel)
 	log.Printf("   wait seconds: %d", *arguments.waitSeconds)
 	for i, cf := range chromeFlags {
 		log.Printf("  chrome flag[%d]: %s", i, cf)
-	}
-	if profileCacheDir != "" {
-		log.Printf("  profile cache: %s", profileCacheDir)
-		log.Printf("   save profile: %v", *arguments.reUseProfile)
 	}
 }
 
@@ -1430,24 +1358,6 @@ func runMCPServer(ctx, browserCtx context.Context, sem chan struct{}) error {
 			mcp.WithString("output", mcp.Description("Output file path (auto-numbered for multiple URLs: <base>_001.png, _002.png, ...)"), mcp.Required()),
 		)...),
 		mcpScreenshotHandler(browserCtx, sem, true),
-	)
-
-	// list_profiles: list available Chrome profile directories
-	s.AddTool(
-		mcp.NewTool("list_profiles",
-			mcp.WithDescription("List available Chrome profile directories for use with the -p flag"),
-		),
-		func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			profiles := listChromeProfiles()
-			if len(profiles) == 0 {
-				return mcp.NewToolResultText("No Chrome profiles found."), nil
-			}
-			var sb strings.Builder
-			for _, p := range profiles {
-				sb.WriteString(fmt.Sprintf("- %s: %s\n", p.name, p.path))
-			}
-			return mcp.NewToolResultText(sb.String()), nil
-		},
 	)
 
 	// --- 6. Start stdio server ---
@@ -1694,54 +1604,4 @@ func convertToJPEG(pngBuf []byte, quality int) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
-}
-
-type chromeProfile struct {
-	name string
-	path string
-}
-
-// listChromeProfiles lists available Chrome profile directories.
-func listChromeProfiles() []chromeProfile {
-	dataDir := chromeUserDataDir()
-	if dataDir == "" {
-		return nil
-	}
-	entries, err := os.ReadDir(dataDir)
-	if err != nil {
-		return nil
-	}
-	var profiles []chromeProfile
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		prefPath := filepath.Join(dataDir, entry.Name(), "Preferences")
-		if _, err := os.Stat(prefPath); err != nil {
-			continue
-		}
-		profiles = append(profiles, chromeProfile{
-			name: entry.Name(),
-			path: filepath.Join(dataDir, entry.Name()),
-		})
-	}
-	return profiles
-}
-
-// chromeUserDataDir returns the default Chrome user data directory for the current OS.
-func chromeUserDataDir() string {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	switch runtime.GOOS {
-	case "darwin":
-		return filepath.Join(homeDir, "Library", "Application Support", "Google", "Chrome")
-	case "linux":
-		return filepath.Join(homeDir, ".config", "google-chrome")
-	case "windows":
-		return filepath.Join(homeDir, "AppData", "Local", "Google", "Chrome", "User Data")
-	default:
-		return ""
-	}
 }

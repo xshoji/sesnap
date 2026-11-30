@@ -7,7 +7,7 @@ sesnap is a CLI and MCP screenshot tool using headless Chrome via [chromedp](htt
 ### Key Selling Points
 
 - **Parallel multi-URL capture** — Multiple URLs are captured simultaneously in separate browser tabs within a single Chrome process, controlled by `-j`/`--parallel` (defaults to `NumCPU`).
-- **Lock-free Chrome profile usage** — The `-p`/`--profile` flag copies the user's Chrome profile to an isolated cache directory, allowing screenshots of logged-in sessions even while the main browser is running.
+- **Dedicated Chrome profile** — `-p`/`--profile` persists sessions without opening or copying the user's everyday Chrome profile.
 - **Single binary, zero runtime deps** — Just Go + Chrome. No npm, no pip, no webdriver.
 
 ## Architecture
@@ -17,16 +17,17 @@ All logic lives in `main.go`. No packages, no subdirectories.
 ### Main Flow (`main()` → `run()`)
 
 1. Parse flags (each flag supports both short `-x` and long `--name` forms)
-2. Copy Chrome profile to cache dir (if `-p`/`--profile` specified)
+2. Initialize and lock the dedicated directory if `-p` is specified
 3. Launch a single Chrome process (`NewExecAllocator` → `NewContext`)
+   - In CLI mode, `-l` opens visible login tabs and waits for Enter before capture.
 4. Spawn goroutines per URL, each creating a new tab (`NewContext(browserCtx)`)
 5. Each tab: set viewport → navigation commit and parsing → wait → clicks → hover → select expansion → capture
 6. Write PNG files
-7. Shutdown Chrome, cleanup profile cache
+7. Shut down Chrome, then release the profile lock
 
 CLI and MCP share lifecycle, per-URL tabs, cancellation, and file saving. Capture deadlines default to 60 seconds (`-t`/`--timeout`, MCP `timeout`); navigation has a 10-second limit. CLI collects all results before returning an error. MCP marks partial and total failures with `IsError`.
 
-Reusable profile caches use a hash of the resolved absolute source path. Copies are published atomically; the same cache cannot be used concurrently. Never delete Chrome's `Singleton*` locks. Forced termination can leave a sesnap `.lock` directory requiring manual removal after confirming it is unused.
+Never delete Chrome's `Singleton*` locks. Remove a stale `.sesnap.lock` directory only after confirming both sesnap and Chrome have exited.
 
 ### Screenshot Modes (the `switch` in `takeScreenshot`)
 
@@ -82,8 +83,7 @@ go test -v
 SESNAP_E2E=1 go test -v
 ```
 
-- Unit tests cover input validation, click ordering, output naming, profile cache isolation, locking, cleanup, and copy failure.
-- E2E tests (`TestE2E_*`) use local HTTP fixtures and require `SESNAP_E2E=1` and Chrome. Both CI workflows enable them.
+- E2E tests (`TestE2E_*`) use local HTTP fixtures and require `SESNAP_E2E=1` and Chrome. Run with `xvfb-run -a` on Linux without a display, as both CI workflows do.
 
 ## Build
 
@@ -95,6 +95,5 @@ go build -ldflags="-s -w" -trimpath -o sesnap main.go
 
 - Single-file project: all code in `main.go`, tests in `main_test.go`
 - Package-level `var arguments` struct holds all flag pointers
-- `stringSlice` type enables repeated flags (`-u`/`--url`, `-C`/`--chrome-flag`, `-c`/`--click`)
-- Reusable profile cache lives under `~/.sesnap/` (overridable via `SESNAP_CACHE_DIR`); other profile copies are temporary
+- `stringSlice` type enables repeated flags (`-u`/`--url`, `-l`/`--login`, `-C`/`--chrome-flag`, `-c`/`--click`)
 - Output numbering for multiple URLs: `<base>_001.png`, `_002.png`, ...

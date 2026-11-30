@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"flag"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,7 +33,6 @@ import (
 
 func setOutputPath(v string) { arguments.outputPath = &v }
 func setProfileDir(v string) { arguments.profileDir = &v }
-func setReUseProfile(v bool) { arguments.reUseProfile = &v }
 func setURLs(u ...string)    { urls = stringSlice(u) }
 
 // ---------------------------------------------------------------------------
@@ -48,19 +49,19 @@ func TestStringSlice_SetAndString(t *testing.T) {
 }
 
 func TestCaptureFlags(t *testing.T) {
-	oldClicks, oldChrome := clickSelectors, chromeFlags
+	oldClicks, oldChrome, oldLogins := clickSelectors, chromeFlags, loginURLs
 	oldParallel, oldTimeout := *arguments.parallel, *arguments.timeoutSeconds
 	oldGroup := *arguments.sequentialPerDomain
 	oldText, oldOption := *arguments.cropByText, *arguments.cropOption
 	t.Cleanup(func() {
-		clickSelectors, chromeFlags = oldClicks, oldChrome
+		clickSelectors, chromeFlags, loginURLs = oldClicks, oldChrome, oldLogins
 		*arguments.parallel, *arguments.timeoutSeconds = oldParallel, oldTimeout
 		*arguments.sequentialPerDomain = oldGroup
 		*arguments.cropByText, *arguments.cropOption = oldText, oldOption
 	})
-	clickSelectors, chromeFlags = nil, nil
+	clickSelectors, chromeFlags, loginURLs = nil, nil, nil
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
-	for _, name := range []string{"c", "click", "C", "chrome-flag", "j", "parallel", "t", "timeout", "S", "sequential-per-domain", "T", "crop-by-text", "O", "crop-options"} {
+	for _, name := range []string{"c", "click", "C", "chrome-flag", "l", "login", "j", "parallel", "t", "timeout", "S", "sequential-per-domain", "T", "crop-by-text", "O", "crop-options"} {
 		f := flag.Lookup(name)
 		if f == nil {
 			t.Fatalf("flag %q is not registered", name)
@@ -70,6 +71,7 @@ func TestCaptureFlags(t *testing.T) {
 	if err := fs.Parse([]string{
 		"--click=.menu, .fallback", "--click=", "-c=.item", "--click=.menu, .fallback",
 		"-C=lang=ja", "--chrome-flag=disable-extensions",
+		"-l=https://first.example/login", "--login=https://second.example/login",
 		"--parallel=5", "-j=2", "--timeout=91", "-t=17",
 		"--sequential-per-domain=false", "-S=true",
 		"--crop-by-text=合計金額", "--crop-options=height=315;border=1;highlight=1",
@@ -86,6 +88,9 @@ func TestCaptureFlags(t *testing.T) {
 	}
 	if want := (stringSlice{"lang=ja", "disable-extensions"}); !reflect.DeepEqual(chromeFlags, want) {
 		t.Fatalf("chrome flags = %v, want %v", chromeFlags, want)
+	}
+	if want := (stringSlice{"https://first.example/login", "https://second.example/login"}); !reflect.DeepEqual(loginURLs, want) {
+		t.Fatalf("login URLs = %v, want %v", loginURLs, want)
 	}
 	if *arguments.parallel != 2 || p.timeout != 17*time.Second {
 		t.Fatalf("parallel = %d, timeout = %v", *arguments.parallel, p.timeout)
@@ -215,183 +220,31 @@ func TestOutputPath_MultipleURLs(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// chromeProfileCacheRoot
-// ---------------------------------------------------------------------------
-
-func TestChromeProfileCacheRoot_EnvVar(t *testing.T) {
-	t.Setenv("SESNAP_CACHE_DIR", "/custom/cache")
-	if got, err := chromeProfileCacheRoot(); err != nil || got != "/custom/cache" {
-		t.Errorf("chromeProfileCacheRoot() = %q, %v, want /custom/cache", got, err)
+func TestPrepareProfile(t *testing.T) {
+	ordinary := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ordinary, "Preferences"), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestChromeProfileCacheRoot_Default(t *testing.T) {
-	t.Setenv("SESNAP_CACHE_DIR", "")
-	home, _ := os.UserHomeDir()
-	want := filepath.Join(home, ".sesnap")
-	if got, err := chromeProfileCacheRoot(); err != nil || got != want {
-		t.Errorf("chromeProfileCacheRoot() = %q, %v, want %q", got, err, want)
+	if _, unlock, err := prepareProfile(ordinary); err == nil {
+		unlock()
+		t.Fatal("ordinary Chrome profile was accepted")
 	}
-}
 
-// ---------------------------------------------------------------------------
-// setupProfileCache
-// ---------------------------------------------------------------------------
-
-func TestSetupProfileCache_EmptyProfileDir(t *testing.T) {
-	setProfileDir("")
-	if got, err := setupProfileCache(); err != nil || got != "" {
-		t.Errorf("setupProfileCache() = %q, %v, want empty string", got, err)
-	}
-}
-
-func TestSetupProfileCache_CopiesProfileToTempDir(t *testing.T) {
-	// Create a fake profile source directory with a marker file
-	srcDir := t.TempDir()
-	os.WriteFile(filepath.Join(srcDir, "Cookies"), []byte("data"), 0644)
-
-	setProfileDir(srcDir)
-	setReUseProfile(false)
-
-	got, err := setupProfileCache()
+	dir := filepath.Join(t.TempDir(), "new-profile")
+	_, unlock, err := prepareProfile(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(got)
-
-	profileName := filepath.Base(srcDir)
-	// Should be a temp directory, not under chromeProfileCacheRoot
-	if got == "" {
-		t.Fatal("setupProfileCache() returned empty string")
+	if _, release, err := prepareProfile(dir); err == nil {
+		release()
+		t.Error("profile was opened twice")
 	}
-	// Verify marker file was copied
-	if _, err := os.Stat(filepath.Join(got, profileName, "Cookies")); err != nil {
-		t.Errorf("Cookies file should exist in cached profile: %v", err)
-	}
-}
-
-func TestSetupProfileCache_ReUseExisting(t *testing.T) {
-	cacheRoot := t.TempDir()
-	t.Setenv("SESNAP_CACHE_DIR", cacheRoot)
-
-	srcDir := t.TempDir()
-	setProfileDir(srcDir)
-	setReUseProfile(true)
-
-	got, err := setupProfileCache()
+	unlock()
+	_, unlock, err = prepareProfile(dir)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("reopen profile: %v", err)
 	}
-	profileName := filepath.Base(srcDir)
-	cachedDir := filepath.Join(got, profileName)
-	os.WriteFile(filepath.Join(cachedDir, "Marker"), []byte("cached"), 0644)
-	if _, err := setupProfileCache(); err == nil {
-		t.Fatal("concurrent cache use should fail")
-	}
-	cleanupProfileCache(got)
-
-	reused, err := setupProfileCache()
-	if err != nil || reused != got {
-		t.Fatalf("reuse = %q, %v, want %q", reused, err, got)
-	}
-	defer cleanupProfileCache(reused)
-	// Marker should still exist (not re-copied)
-	if _, err := os.Stat(filepath.Join(cachedDir, "Marker")); err != nil {
-		t.Error("Marker should still exist in reuse mode")
-	}
-}
-
-func TestSetupProfileCache_Isolation(t *testing.T) {
-	t.Setenv("SESNAP_CACHE_DIR", t.TempDir())
-	setReUseProfile(true)
-	var caches []string
-	for _, marker := range []string{"first", "second"} {
-		source := filepath.Join(t.TempDir(), "Default")
-		os.Mkdir(source, 0700)
-		os.WriteFile(filepath.Join(source, "Cookies"), []byte(marker), 0600)
-		setProfileDir(source)
-		cache, err := setupProfileCache()
-		if err != nil {
-			t.Fatal(err)
-		}
-		caches = append(caches, cache)
-		data, err := os.ReadFile(filepath.Join(cache, "Default", "Cookies"))
-		if err != nil || string(data) != marker {
-			t.Fatalf("cached cookies = %q, %v", data, err)
-		}
-		cleanupProfileCache(cache)
-	}
-	if caches[0] == caches[1] {
-		t.Fatal("different sources must not share a cache")
-	}
-}
-
-func TestSetupProfileCache_CopyFailure(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("SESNAP_CACHE_DIR", root)
-	setReUseProfile(true)
-	// Unix socket paths have a small OS limit; keep the fixture path short.
-	source, err := os.MkdirTemp("", "ss-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(source) })
-	if err := os.WriteFile(filepath.Join(source, "Cookies"), []byte("partial copy"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("unix", filepath.Join(source, "socket"))
-	if err != nil {
-		t.Skipf("cannot create socket: %v", err)
-	}
-	defer listener.Close()
-	setProfileDir(source)
-	if _, err := setupProfileCache(); err == nil {
-		t.Fatal("copy of socket must fail")
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("failed copy left cache/lock behind: %v, %v", entries, err)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// cleanupProfileCache
-// ---------------------------------------------------------------------------
-
-func TestCleanupProfileCache_EmptyDir(t *testing.T) {
-	// Should not panic with empty string
-	setReUseProfile(false)
-	cleanupProfileCache("")
-}
-
-func TestCleanupProfileCache_DeletesWhenNotReuse(t *testing.T) {
-	dir := t.TempDir()
-	marker := filepath.Join(dir, "test")
-	os.WriteFile(marker, []byte("x"), 0644)
-
-	setReUseProfile(false)
-	cleanupProfileCache(dir)
-
-	if _, err := os.Stat(dir); err == nil {
-		t.Error("cache dir should have been deleted")
-	}
-}
-
-func TestCleanupProfileCache_KeepsWhenReuse(t *testing.T) {
-	dir := t.TempDir()
-	marker := filepath.Join(dir, "test")
-	os.WriteFile(marker, []byte("x"), 0644)
-
-	setReUseProfile(true)
-	os.Mkdir(dir+".lock", 0700)
-	cleanupProfileCache(dir)
-
-	if _, err := os.Stat(marker); err != nil {
-		t.Error("cache dir should have been kept in reuse mode")
-	}
-	if _, err := os.Stat(dir + ".lock"); !os.IsNotExist(err) {
-		t.Fatal("cache lock should have been released")
-	}
+	unlock()
 }
 
 // ---------------------------------------------------------------------------
@@ -888,171 +741,88 @@ func TestE2E_SelectorEscaping(t *testing.T) {
 	}
 }
 
-func TestE2E_CopiedProfileSession(t *testing.T) {
+func TestE2E_LoginProfile(t *testing.T) {
 	skipUnlessE2E(t)
-	const cookieName, cookieValue = "sesnap_session", "signed-in"
+	logins := make(chan string, 4)
+	captures := make(chan bool, 3)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/login" {
-			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: cookieValue, Path: "/"})
+		switch r.URL.Path {
+		case "/first", "/second":
+			http.SetCookie(w, &http.Cookie{Name: r.URL.Path[1:], Value: "signed-in", Path: "/", HttpOnly: true})
+			logins <- r.URL.Path
+		case "/capture":
+			first, e1 := r.Cookie("first")
+			second, e2 := r.Cookie("second")
+			captures <- e1 == nil && e2 == nil && first.Value == "signed-in" && second.Value == "signed-in"
 		}
-		w.Write([]byte("<html><body>Session fixture</body></html>"))
+		fmt.Fprint(w, "<html><body>Login fixture</body></html>")
 	}))
 	defer srv.Close()
 
-	oldArgs := arguments
-	t.Cleanup(func() { arguments = oldArgs })
-	root := t.TempDir()
-	t.Setenv("TMPDIR", root)
-	setProfileDir(filepath.Join(root, "Default"))
-	setReUseProfile(false)
-
-	alloc, closeAlloc := chromedp.NewExecAllocator(context.Background(),
-		append(chromedp.DefaultExecAllocatorOptions[:],
-			chromedp.UserDataDir(root),
-			chromedp.NoSandbox,
-			chromedp.Flag("use-mock-keychain", false),
-			chromedp.Flag("password-store", "keychain"),
-		)...,
-	)
-	defer closeAlloc()
-	seed, closeSeed := chromedp.NewContext(alloc)
-	defer closeSeed()
-	// Don't let Chrome revisit /login when restoring the copied session.
-	if err := chromedp.Run(seed, chromedp.Navigate(srv.URL+"/login"), chromedp.Navigate("about:blank")); err != nil {
-		t.Fatal(err)
-	}
-	// Quit without closing the last window, which clears session cookies on Linux.
-	closeCtx, cancel := context.WithTimeout(seed, cleanupTimeout)
+	oldArgs, oldURLs, oldLogins, oldInput := arguments, urls, loginURLs, os.Stdin
+	t.Cleanup(func() { arguments, urls, loginURLs, os.Stdin = oldArgs, oldURLs, oldLogins, oldInput })
+	dir := t.TempDir()
+	setProfileDir(filepath.Join(dir, "new-profile"))
+	setURLs(srv.URL + "/capture")
+	wait := 0
+	arguments.waitSeconds = &wait
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := chromedp.Cancel(closeCtx); err != nil {
-		t.Fatal(err)
+
+	for _, input := range []string{"no newline", "\n"} {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		defer writer.Close()
+		os.Stdin = reader
+		output := filepath.Join(dir, "interactive.png")
+		setOutputPath(output)
+		loginURLs = stringSlice{srv.URL + "/first", srv.URL + "/second"}
+		done := make(chan error, 1)
+		go func() { done <- run(ctx) }()
+		for _, want := range []string{"/first", "/second"} {
+			select {
+			case got := <-logins:
+				if got != want {
+					cancel()
+					<-done
+					t.Fatalf("login tab = %s, want %s", got, want)
+				}
+			case err := <-done:
+				t.Fatalf("exited before opening %s: %v", want, err)
+			case <-ctx.Done():
+				<-done
+				t.Fatal(ctx.Err())
+			}
+		}
+		_, writeErr := writer.WriteString(input)
+		writer.Close()
+		err = <-done
+		if writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		if input == "\n" {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(output); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if !errors.Is(err, io.EOF) || len(captures) != 0 {
+			t.Fatalf("without Enter: run error = %v, capture requests = %d", err, len(captures))
+		}
 	}
 
-	cache, err := setupProfileCache()
-	if err != nil {
+	loginURLs = nil
+	setOutputPath(filepath.Join(dir, "headless.png"))
+	if err := run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer cleanupProfileCache(cache)
-	ctx, shutdown := newBrowserContext(cache)
-	defer shutdown()
-	var cookie string
-	if err := chromedp.Run(ctx, chromedp.Navigate(srv.URL), chromedp.Evaluate(`document.cookie`, &cookie)); err != nil {
-		t.Fatal(err)
-	}
-	if want := cookieName + "=" + cookieValue; cookie != want {
-		t.Fatalf("copied profile cookie = %q, want %q", cookie, want)
-	}
-}
-
-func TestE2E_CLIProfileCleanup(t *testing.T) {
-	skipUnlessE2E(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("<html><body>Captured</body></html>"))
-	}))
-	defer srv.Close()
-	oldArgs, oldURLs, oldFlags, oldClicks, oldScale := arguments, urls, chromeFlags, clickSelectors, deviceScaleFactor
-	t.Cleanup(func() {
-		arguments, urls, chromeFlags, clickSelectors, deviceScaleFactor = oldArgs, oldURLs, oldFlags, oldClicks, oldScale
-	})
-	wait, parallel := 0, 2
-	arguments.waitSeconds, arguments.parallel = &wait, &parallel
-	group := true
-	arguments.sequentialPerDomain = &group
-	clickSelectors = nil
-	deviceScaleFactor = 1
-	for _, scenario := range []string{"success", "partial failure", "locked"} {
-		t.Run(scenario, func(t *testing.T) {
-			t.Setenv("SESNAP_CACHE_DIR", t.TempDir())
-			tempRoot := t.TempDir()
-			t.Setenv("TMPDIR", tempRoot)
-			output := filepath.Join(t.TempDir(), "result.png")
-			profile := filepath.Join(t.TempDir(), "Default")
-			if err := os.Mkdir(profile, 0700); err != nil {
-				t.Fatal(err)
-			}
-			marker := filepath.Join(profile, "auth-marker")
-			if err := os.WriteFile(marker, []byte("old"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			setReUseProfile(true)
-			otherProfile := filepath.Join(t.TempDir(), "Default")
-			if err := os.Mkdir(otherProfile, 0700); err != nil {
-				t.Fatal(err)
-			}
-			setProfileDir(otherProfile)
-			otherCache, err := setupProfileCache()
-			if err != nil {
-				t.Fatal(err)
-			}
-			cleanupProfileCache(otherCache)
-			setProfileDir(profile)
-			cache, err := setupProfileCache()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if scenario != "locked" {
-				cleanupProfileCache(cache)
-			}
-			if err := os.WriteFile(marker, []byte("new"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			setOutputPath(output)
-			setReUseProfile(false)
-			setURLs(srv.URL, srv.URL)
-			if scenario == "partial failure" {
-				urls[0] = "http://127.0.0.1:0"
-			}
-			err = run(context.Background())
-			if scenario == "partial failure" {
-				if err == nil || !strings.Contains(err.Error(), urls[0]) {
-					t.Fatalf("expected URL capture failure, got: %v", err)
-				}
-				if _, err := os.Stat(strings.TrimSuffix(output, ".png") + "_001.png"); !os.IsNotExist(err) {
-					t.Fatal("navigation error must not produce a screenshot")
-				}
-			} else if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := os.Stat(strings.TrimSuffix(output, ".png") + "_002.png"); err != nil {
-				t.Fatalf("successful URL was not saved: %v", err)
-			}
-			entries, err := filepath.Glob(filepath.Join(tempRoot, "sesnap-userdata-*"))
-			if err != nil || len(entries) != 0 {
-				t.Fatalf("temporary profiles remain: %v, %v", entries, err)
-			}
-			if _, err := os.Stat(filepath.Join(otherCache, "Default")); err != nil {
-				t.Fatalf("unrelated profile cache was removed: %v", err)
-			}
-			if scenario == "success" {
-				if _, err := os.Stat(cache); !os.IsNotExist(err) {
-					t.Fatalf("persistent cache remains after success: %v", err)
-				}
-			} else {
-				data, err := os.ReadFile(filepath.Join(cache, "Default", "auth-marker"))
-				if err != nil || string(data) != "old" {
-					t.Fatalf("persistent cache was changed: %q, %v", data, err)
-				}
-			}
-			if scenario == "locked" {
-				if _, err := os.Stat(cache + ".lock"); err != nil {
-					t.Fatalf("active cache lock was removed: %v", err)
-				}
-				return
-			}
-			setReUseProfile(true)
-			rebuilt, err := setupProfileCache()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer cleanupProfileCache(rebuilt)
-			want := "old"
-			if scenario == "success" {
-				want = "new"
-			}
-			data, err := os.ReadFile(filepath.Join(rebuilt, "Default", "auth-marker"))
-			if err != nil || string(data) != want {
-				t.Fatalf("next reuse profile = %q, %v, want %q", data, err, want)
-			}
-		})
+	if len(captures) != 2 || !<-captures || !<-captures {
+		t.Fatal("both interactive and subsequent headless captures must send both session cookies")
 	}
 }
