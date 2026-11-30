@@ -906,12 +906,27 @@ func TestE2E_CopiedProfileSession(t *testing.T) {
 	setProfileDir(filepath.Join(root, "Default"))
 	setReUseProfile(false)
 
-	seed, closeSeed := newBrowserContext(root)
+	alloc, closeAlloc := chromedp.NewExecAllocator(context.Background(),
+		append(chromedp.DefaultExecAllocatorOptions[:],
+			chromedp.UserDataDir(root),
+			chromedp.NoSandbox,
+			chromedp.Flag("use-mock-keychain", false),
+			chromedp.Flag("password-store", "keychain"),
+		)...,
+	)
+	defer closeAlloc()
+	seed, closeSeed := chromedp.NewContext(alloc)
 	defer closeSeed()
-	if err := chromedp.Run(seed, chromedp.Navigate(srv.URL+"/login")); err != nil {
+	// Don't let Chrome revisit /login when restoring the copied session.
+	if err := chromedp.Run(seed, chromedp.Navigate(srv.URL+"/login"), chromedp.Navigate("about:blank")); err != nil {
 		t.Fatal(err)
 	}
-	closeSeed()
+	// Quit without closing the last window, which clears session cookies on Linux.
+	closeCtx, cancel := context.WithTimeout(seed, cleanupTimeout)
+	defer cancel()
+	if err := chromedp.Cancel(closeCtx); err != nil {
+		t.Fatal(err)
+	}
 
 	cache, err := setupProfileCache()
 	if err != nil {
