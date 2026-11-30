@@ -899,9 +899,8 @@ func TestE2E_CopiedProfileSession(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	oldArgs, oldFlags := arguments, chromeFlags
-	t.Cleanup(func() { arguments, chromeFlags = oldArgs, oldFlags })
-	chromeFlags = nil
+	oldArgs := arguments
+	t.Cleanup(func() { arguments = oldArgs })
 	root := t.TempDir()
 	t.Setenv("TMPDIR", root)
 	setProfileDir(filepath.Join(root, "Default"))
