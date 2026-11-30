@@ -224,10 +224,10 @@ func (p captureParams) urlGroups(urls []string) [][]int {
 	for i, raw := range urls {
 		u, err := url.Parse(raw)
 		host := ""
-		if err == nil {
+		if err == nil && p.sequentialPerDomain {
 			host = strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 		}
-		if p.sequentialPerDomain && host != "" {
+		if host != "" {
 			if group, ok := hosts[host]; ok {
 				groups[group] = append(groups[group], i)
 				continue
@@ -279,7 +279,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	// Restore default signal handling after the first signal; a second forces exit.
 	stopOnSignal := context.AfterFunc(ctx, stop)
-	err := run(ctx)
+	err := run(ctx, confirmLogin)
 	stopOnSignal()
 	stop()
 	if err != nil {
@@ -289,7 +289,7 @@ func main() {
 }
 
 // run owns the browser and profile for both CLI and MCP execution.
-func run(ctx context.Context) error {
+func run(ctx context.Context, confirm func(context.Context, context.Context) error) error {
 	if *arguments.parallel < 1 {
 		return fmt.Errorf("parallel must be at least 1")
 	}
@@ -319,14 +319,22 @@ func run(ctx context.Context) error {
 	logins := make([]loginPage, len(loginURLs))
 	for i, raw := range loginURLs {
 		address, script, hasScript := strings.Cut(raw, loginScriptSeparator)
-		u, err := url.Parse(address)
-		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		var selector string
+		if hasScript {
+			var hasSelector bool
+			address, selector, hasSelector = strings.Cut(address, ";wait-for:")
+			if hasSelector && strings.TrimSpace(selector) == "" {
+				return fmt.Errorf("login wait-for %d must not be empty", i+1)
+			}
+		}
+		origin := urlOrigin(address)
+		if origin == "" {
 			return fmt.Errorf("login URL %d must be an absolute HTTP(S) URL", i+1)
 		}
 		if hasScript && strings.TrimSpace(script) == "" {
 			return fmt.Errorf("login script %d must not be empty", i+1)
 		}
-		logins[i] = loginPage{address, script}
+		logins[i] = loginPage{url: address, origin: origin, selector: selector, script: script}
 	}
 	if !*arguments.mcpMode {
 		if len(urls) == 0 || strings.TrimSpace(*arguments.outputPath) == "" {
@@ -363,7 +371,7 @@ func run(ctx context.Context) error {
 	}
 	logSettings(profileDir)
 	if len(logins) != 0 {
-		if err := loginBeforeCapture(ctx, browserCtx, logins, params.timeout); err != nil {
+		if err := loginBeforeCapture(ctx, browserCtx, logins, params.timeout, confirm); err != nil {
 			return err
 		}
 	}
@@ -394,41 +402,81 @@ func run(ctx context.Context) error {
 }
 
 type loginPage struct {
-	url    string
-	script string
+	url      string
+	origin   string
+	selector string
+	script   string
 }
 
-func loginBeforeCapture(ctx, browserCtx context.Context, logins []loginPage, timeout time.Duration) error {
-	for i, login := range logins {
-		tab, closeTab := chromedp.NewContext(browserCtx)
-		defer closeTab()
-		stop := context.AfterFunc(ctx, closeTab)
-		defer stop()
-		// The first Run binds CDP events to this context until the tab closes.
-		timer := time.AfterFunc(navigationTimeout, closeTab)
-		err := chromedp.Run(tab, chromedp.ActionFunc(func(ctx context.Context) error {
-			return navigate(ctx, login.url)
-		}))
-		if !timer.Stop() {
-			return fmt.Errorf("open login URL %d: %w", i+1, context.DeadlineExceeded)
-		}
-		if err != nil {
-			return fmt.Errorf("open login URL %d: %w", i+1, err)
-		}
-		if login.script == "" {
-			continue
-		}
-		scriptCtx, cancel := context.WithTimeout(tab, timeout)
-		err = chromedp.Run(scriptCtx, chromedp.Evaluate(login.script, nil, func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams {
-			return p.WithAwaitPromise(true)
-		}))
-		cancel()
-		if err != nil {
-			return fmt.Errorf("login script %d: %w", i+1, err)
-		}
+func urlOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	host := strings.ToLower(u.Host)
+	if (u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443") {
+		host = strings.TrimSuffix(host, ":"+u.Port())
+	}
+	return u.Scheme + "://" + host
+}
+
+func openLoginTab(tab context.Context, closeTab context.CancelFunc, login loginPage, timeout time.Duration) error {
+	// The first Run binds CDP events to this context until the tab closes.
+	timer := time.AfterFunc(navigationTimeout, closeTab)
+	err := chromedp.Run(tab, chromedp.ActionFunc(func(ctx context.Context) error {
+		return navigate(ctx, login.url)
+	}))
+	if !timer.Stop() {
+		return context.DeadlineExceeded
+	}
+	if err != nil || login.script == "" {
+		return err
 	}
 
+	scriptCtx, cancel := context.WithTimeout(tab, timeout)
+	defer cancel()
+	if err := chromedp.Run(scriptCtx, page.BringToFront(), loginScript(login)); err != nil {
+		return fmt.Errorf("run script: %w", err)
+	}
+	return nil
+}
+
+func loginScript(login loginPage) chromedp.Action {
+	origin, _ := json.Marshal(login.origin)
+	selector, _ := json.Marshal(login.selector)
+	script, _ := json.Marshal(login.script)
+	// Check and execute in the same document, including after asynchronous waits.
+	expression := fmt.Sprintf(`(async () => {
+		if (window.location.origin !== %s) throw new Error("login script origin mismatch");
+		if (document.readyState !== "complete") {
+			await new Promise(resolve => window.addEventListener("load", resolve, {once: true}));
+		}
+		const selector = %s;
+		if (selector) {
+			for (;;) {
+				const node = document.querySelector(selector);
+				if (node && node.checkVisibility({visibilityProperty: true, opacityProperty: true})) break;
+				await new Promise(requestAnimationFrame);
+			}
+		}
+		await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+		if (window.location.origin !== %s) throw new Error("login script origin mismatch");
+		await (0, eval)(%s);
+	})()`, origin, selector, origin, script)
+	return chromedp.Evaluate(expression, nil, func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams {
+		return p.WithAwaitPromise(true)
+	})
+}
+
+func confirmLogin(ctx, browserCtx context.Context) error {
+	if err := flushTerminalInput(os.Stdin); err != nil {
+		return fmt.Errorf("--login requires an interactive terminal: %w", err)
+	}
 	fmt.Fprintln(os.Stderr, "Finish logging in on all Chrome tabs, then press Enter here to start capture.")
+	return readLoginEnter(ctx, browserCtx)
+}
+
+func readLoginEnter(ctx, browserCtx context.Context) error {
 	input := bufio.NewReader(os.Stdin)
 	entered := make(chan error, 1)
 	go func() {
@@ -446,6 +494,19 @@ func loginBeforeCapture(ctx, browserCtx context.Context, logins []loginPage, tim
 		}
 		return ctx.Err()
 	}
+}
+
+func loginBeforeCapture(ctx, browserCtx context.Context, logins []loginPage, timeout time.Duration, confirm func(context.Context, context.Context) error) error {
+	for i, login := range logins {
+		tab, closeTab := chromedp.NewContext(browserCtx)
+		defer closeTab()
+		stop := context.AfterFunc(ctx, closeTab)
+		defer stop()
+		if err := openLoginTab(tab, closeTab, login, timeout); err != nil {
+			return fmt.Errorf("login URL %d: %w", i+1, err)
+		}
+	}
+	return confirm(ctx, browserCtx)
 }
 
 func saveImage(path string, buf []byte) error {
@@ -506,6 +567,9 @@ func prepareProfile(path string) (string, func(), error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", nil, fmt.Errorf("create profile directory: %w", err)
 	}
+	if err := checkProfileOwner(dir); err != nil {
+		return "", nil, fmt.Errorf("unsafe profile directory %s: %w", dir, err)
+	}
 	const lockName, markerName = ".sesnap.lock", ".sesnap-profile"
 	lock := filepath.Join(dir, lockName)
 	if err := os.Mkdir(lock, 0700); err != nil {
@@ -544,6 +608,9 @@ func newBrowserContext(userDataDir string) (context.Context, func()) {
 		chromedp.Flag("no-first-run", true),
 		chromedp.Flag("no-default-browser-check", true),
 	)
+	if path := os.Getenv("SESNAP_CHROME_PATH"); path != "" {
+		opts = append(opts, chromedp.ExecPath(path))
+	}
 
 	// Apply extra Chrome flags from -C options
 	for _, cf := range chromeFlags {

@@ -3,7 +3,7 @@ release:
   replace_existing_artifacts: true
 
 builds:
-  - main: main.go
+  - main: .
     binary: sesnap
     goos:
       - windows

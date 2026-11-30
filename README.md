@@ -29,8 +29,10 @@ brew install xshoji/tap/sesnap --cask
 ```bash
 git clone https://github.com/xshoji/sesnap.git
 cd sesnap
-go build -ldflags="-s -w" -trimpath -o sesnap main.go
+go build -ldflags="-s -w" -trimpath -o sesnap .
 ```
+
+Set `SESNAP_CHROME_PATH` to use a specific Chrome executable.
 
 ## Usage
 
@@ -170,17 +172,19 @@ Both screenshot tools accept `crop_by_text` and `crop_options` with the same sem
 
 `-p` now uses a dedicated [Chrome user-data directory](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md) directly. Choose a new or empty directory; sesnap initializes it and reuses it on later runs. Do not pass your everyday Chrome profile or an old cache. `-r` and `SESNAP_CACHE_DIR` are no longer used. Without `-p`, Chrome uses a temporary profile.
 
-`-l` opens each login URL in its own tab before any `-u` capture starts. Finish signing in on all tabs, then press Enter in the terminal. sesnap does not detect login success. Chrome stays visible for that run; rerun with `-l` if the session expires. `-l` is CLI-only; to use the saved session in MCP, start the server with `-p` pointing to the same dedicated directory.
+`-l` opens each login URL in its own tab before any `-u` capture starts. Finish signing in on all tabs, then press Enter after the prompt. `-l` requires a terminal and discards input queued before the prompt. sesnap does not detect login success.
 
-Append `;javascript:CODE` to fill or submit a login form as soon as the page opens. Each script runs once, before the Enter prompt. A returned Promise must settle within the `-t` timeout; a script error stops the run. Complete any remaining steps, such as MFA, before pressing Enter. Only run scripts you trust, and do not put real passwords on the command line: they can appear in shell history and process arguments.
+Append `;javascript:CODE` to fill or submit a login form before the Enter prompt. sesnap waits for page load and two animation frames. For a form rendered later, add `;wait-for:CSS` before `;javascript:` to wait for a visible element. Readiness and any returned Promise share the `-t` timeout. A script runs only on the origin named in its `-l` URL; to automate an external identity provider, specify its login URL directly. Only run trusted scripts and keep real passwords off the command line.
 
 ```bash
 sesnap -p "$HOME/.sesnap/work" \
-  -l 'https://example.com/login;javascript:document.querySelector("#sign-in").click()' \
+  -l 'https://example.com/login;wait-for:#sign-in;javascript:document.querySelector("#sign-in").click()' \
   -u https://example.com/dashboard -o /tmp/dashboard.png
 ```
 
-Only one sesnap process may use a dedicated directory at a time. After forced termination, remove its `.sesnap.lock` directory only after confirming the previous sesnap and Chrome processes exited. Never delete Chrome's `Singleton*` locks.
+After Enter, sesnap closes the login tabs and opens a separate tab for each capture URL. Authentication must use state shared across tabs, such as cookies; `sessionStorage` does not carry over. `-l` is CLI-only; for MCP, log in first with the CLI and then start the server with the same `-p`. Remove old `-r` arguments and `list_profiles` calls from MCP clients.
+
+Use a private directory owned by your user (`0700` on macOS/Linux). Only one sesnap process may use it at a time. After forced termination, remove its `.sesnap.lock` directory only after confirming sesnap and Chrome have exited. Never delete Chrome's `Singleton*` locks.
 
 ### Limitations
 

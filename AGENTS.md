@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-sesnap is a CLI and MCP screenshot tool using headless Chrome via [chromedp](https://github.com/chromedp/chromedp). All logic is in `main.go`; the other direct dependency is mcp-go. Only Chrome is required at runtime — no Node.js, no Puppeteer, no Playwright.
+sesnap is a CLI and MCP screenshot tool using Chrome via [chromedp](https://github.com/chromedp/chromedp). Only Chrome is required at runtime — no Node.js, no Puppeteer, no Playwright.
 
 ### Key Selling Points
 
@@ -12,7 +12,7 @@ sesnap is a CLI and MCP screenshot tool using headless Chrome via [chromedp](htt
 
 ## Architecture
 
-All logic lives in `main.go`. No packages, no subdirectories.
+Application logic lives in `main.go`; platform files handle the terminal and profile permissions.
 
 ### Main Flow (`main()` → `run()`)
 
@@ -20,7 +20,7 @@ All logic lives in `main.go`. No packages, no subdirectories.
 2. Initialize and lock the dedicated directory if `-p` is specified
 3. Launch a single Chrome process (`NewExecAllocator` → `NewContext`)
    - In CLI mode, `-l` opens visible login tabs and waits for Enter before capture.
-4. Spawn goroutines per URL, each creating a new tab (`NewContext(browserCtx)`)
+4. Close login tabs after confirmation and capture URLs in separate tabs.
 5. Each tab: set viewport → navigation commit and parsing → wait → clicks → hover → select expansion → capture
 6. Write PNG files
 7. Shut down Chrome, then release the profile lock
@@ -88,12 +88,12 @@ SESNAP_E2E=1 go test -v
 ## Build
 
 ```bash
-go build -ldflags="-s -w" -trimpath -o sesnap main.go
+go build -ldflags="-s -w" -trimpath -o sesnap .
 ```
 
 ## Conventions
 
-- Single-file project: all code in `main.go`, tests in `main_test.go`
+- Tests live in `main_test.go`.
 - Package-level `var arguments` struct holds all flag pointers
 - `stringSlice` type enables repeated flags (`-u`/`--url`, `-l`/`--login`, `-C`/`--chrome-flag`, `-c`/`--click`)
 - Output numbering for multiple URLs: `<base>_001.png`, `_002.png`, ...

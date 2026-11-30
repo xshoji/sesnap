@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -245,6 +246,15 @@ func TestPrepareProfile(t *testing.T) {
 		t.Fatalf("reopen profile: %v", err)
 	}
 	unlock()
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dir, 0770); err != nil {
+			t.Fatal(err)
+		}
+		if _, release, err := prepareProfile(dir); err == nil {
+			release()
+			t.Fatal("group-writable profile was accepted")
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -745,7 +755,9 @@ func TestE2E_LoginProfile(t *testing.T) {
 	skipUnlessE2E(t)
 	logins := make(chan string, 4)
 	submissions := make(chan bool, 2)
-	captures := make(chan bool, 3)
+	captures := make(chan bool, 4)
+	tabSessions := make(chan string, 3)
+	started := map[string]chan struct{}{"first": make(chan struct{}, 1), "second": make(chan struct{}, 1)}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/first", "/second":
@@ -754,30 +766,51 @@ func TestE2E_LoginProfile(t *testing.T) {
 			}
 			logins <- r.URL.Path
 			if r.URL.Path == "/first" {
-				fmt.Fprint(w, `<html><body><form action="/post-login" method="post">
+				fmt.Fprint(w, `<html><body><form hidden action="/post-login" method="post">
 					<input name="id"><input name="password" type="password"><button>Sign in</button>
-				</form></body></html>`)
+				</form><script>window.addEventListener("load", () => setTimeout(() => {
+					document.querySelector("form").hidden = false;
+				}, 500));</script></body></html>`)
 				return
 			}
 		case "/post-login":
 			submissions <- r.Method == http.MethodPost && r.PostFormValue("id") == "test-user" && r.PostFormValue("password") == "test-password"
 			http.SetCookie(w, &http.Cookie{Name: "first", Value: "signed-in", Path: "/", HttpOnly: true})
 		case "/capture":
+			// Each interactive capture must arrive before the other can finish.
+			if pair := r.URL.Query().Get("pair"); pair != "" {
+				started[pair] <- struct{}{}
+				select {
+				case <-started[r.URL.Query().Get("peer")]:
+				case <-time.After(5 * time.Second):
+					captures <- false
+					return
+				}
+			}
 			first, e1 := r.Cookie("first")
 			second, e2 := r.Cookie("second")
 			captures <- e1 == nil && e2 == nil && first.Value == "signed-in" && second.Value == "signed-in"
+			fmt.Fprint(w, `<html><body><script>fetch("/tab-session?value=" +
+				encodeURIComponent(sessionStorage.getItem("login") || ""));</script></body></html>`)
+			return
+		case "/tab-session":
+			tabSessions <- r.URL.Query().Get("value")
 		}
 		fmt.Fprint(w, "<html><body>Login fixture</body></html>")
 	}))
 	defer srv.Close()
+	other := httptest.NewServer(srv.Config.Handler)
+	defer other.Close()
 
 	oldArgs, oldURLs, oldLogins, oldInput := arguments, urls, loginURLs, os.Stdin
 	t.Cleanup(func() { arguments, urls, loginURLs, os.Stdin = oldArgs, oldURLs, oldLogins, oldInput })
 	dir := t.TempDir()
 	setProfileDir(filepath.Join(dir, "new-profile"))
-	setURLs(srv.URL + "/capture")
-	wait := 0
+	setURLs(srv.URL+"/capture?pair=first&peer=second", srv.URL+"/capture?pair=second&peer=first")
+	wait, parallel, sequential := 0, 2, false
 	arguments.waitSeconds = &wait
+	arguments.parallel = &parallel
+	arguments.sequentialPerDomain = &sequential
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -792,15 +825,17 @@ func TestE2E_LoginProfile(t *testing.T) {
 		output := filepath.Join(dir, "interactive.png")
 		setOutputPath(output)
 		// Multiple statements and a delayed Promise distinguish parsing and waiting failures.
-		loginURLs = stringSlice{srv.URL + `/first;javascript:(async () => {
+		loginURLs = stringSlice{srv.URL + `/first;wait-for:form;javascript:(async () => {
 			if (location.pathname !== "/first") throw Error("wrong tab");
-			await new Promise(resolve => setTimeout(resolve, 500));
+			if (!document.querySelector("form").checkVisibility()) throw Error("form not visible");
+			await Promise.resolve();
+			sessionStorage.setItem("login", "same-tab");
 			document.querySelector("[name=id]").value = "test-user";
 			document.querySelector("[name=password]").value = "test-password";
 			document.querySelector("button").click();
-		})()`, srv.URL + "/second"}
+		})()`, other.URL + "/second"}
 		done := make(chan error, 1)
-		go func() { done <- run(ctx) }()
+		go func() { done <- run(ctx, readLoginEnter) }()
 		for _, want := range []string{"/first", "/second"} {
 			select {
 			case got := <-logins:
@@ -840,8 +875,10 @@ func TestE2E_LoginProfile(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := os.Stat(output); err != nil {
-				t.Fatal(err)
+			for i := range urls {
+				if _, err := os.Stat(outputPath(i)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			continue
 		}
@@ -851,11 +888,47 @@ func TestE2E_LoginProfile(t *testing.T) {
 	}
 
 	loginURLs = nil
+	setURLs(srv.URL + "/capture")
 	setOutputPath(filepath.Join(dir, "headless.png"))
-	if err := run(ctx); err != nil {
+	if err := run(ctx, readLoginEnter); err != nil {
 		t.Fatal(err)
 	}
-	if len(captures) != 2 || !<-captures || !<-captures {
-		t.Fatal("both interactive and subsequent headless captures must send both session cookies")
+	if len(captures) != 3 || !<-captures || !<-captures || !<-captures {
+		t.Fatal("both parallel captures and the subsequent headless capture must send both session cookies")
+	}
+	for range 3 {
+		select {
+		case got := <-tabSessions:
+			if got != "" {
+				t.Fatalf("capture inherited login tab session %q", got)
+			}
+		case <-ctx.Done():
+			t.Fatal("capture page did not report its tab session")
+		}
+	}
+}
+
+func TestE2E_LoginScriptOrigin(t *testing.T) {
+	skipUnlessE2E(t)
+	landed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "<html><body>Redirect destination</body></html>")
+	}))
+	defer landed.Close()
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, landed.URL, http.StatusFound)
+	}))
+	defer start.Close()
+	ctx, closeBrowser := startTestBrowser(t)
+	defer closeBrowser()
+	tab, closeTab := chromedp.NewContext(ctx)
+	defer closeTab()
+	err := openLoginTab(tab, closeTab, loginPage{url: start.URL, origin: start.URL,
+		script: `document.title = "script ran"`}, navigationTimeout)
+	if err == nil || !strings.Contains(err.Error(), "origin mismatch") {
+		t.Fatalf("cross-origin redirect: %v", err)
+	}
+	var title string
+	if err := chromedp.Run(tab, chromedp.Title(&title)); err != nil || title != "" {
+		t.Fatalf("redirect destination title = %q, error = %v", title, err)
 	}
 }
