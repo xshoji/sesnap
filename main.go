@@ -505,6 +505,9 @@ func readLoginEnter(ctx context.Context) error {
 }
 
 func loginBeforeCapture(ctx context.Context, profileDir string, logins []loginPage, timeout time.Duration, confirm func(context.Context, context.Context) error) error {
+	if err := initLoginPreferences(profileDir); err != nil {
+		return fmt.Errorf("initialize login profile preferences: %w", err)
+	}
 	browserCtx, shutdown := newBrowserContext(profileDir, loginBrowser)
 	defer shutdown()
 	if err := chromedp.Run(browserCtx); err != nil {
@@ -521,6 +524,30 @@ func loginBeforeCapture(ctx context.Context, profileDir string, logins []loginPa
 		}
 	}
 	return confirm(ctx, browserCtx)
+}
+
+func initLoginPreferences(profileDir string) error {
+	dir := filepath.Join(profileDir, "Default")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "Preferences")
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// Chrome ignores --restore-last-session on a new profile. The explicit
+	// startup preference keeps session cookies when its last window closes.
+	const restoreLastSession = `{"session":{"restore_on_startup":1}}`
+	_, writeErr := f.WriteString(restoreLastSession)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
 }
 
 func saveImage(path string, buf []byte) error {
