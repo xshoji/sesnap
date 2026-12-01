@@ -1,30 +1,26 @@
 # sesnap
 
-A CLI and MCP screenshot tool powered by [chromedp](https://github.com/chromedp/chromedp). Only Chrome is required at runtime.
-
-- Capture multiple URLs in parallel within one Chrome process.
-- Log in manually before capture and reuse a dedicated Chrome profile.
-- Capture viewports, full pages, or elements, with optional interactions and a browser-style address bar.
+Capture web pages from the command line or an MCP client. sesnap uses one Chrome process to capture multiple URLs in parallel, with a separate tab for each URL. Capture a viewport, a full page, or an element, and use a dedicated Chrome profile for sites that require sign-in.
 
 <img width="50%" height="50%" alt="Browser-style address bar sample" src="https://github.com/user-attachments/assets/b05a3711-92b4-4e00-bfca-e96cca693d67"/>
 
-## Requirements
-
-- Google Chrome / Chromium installed
-
-**For development:**
-- Go 1.26+
-
 ## Installation
 
-### Homebrew
+Install Google Chrome or Chromium. sesnap uses [chromedp](https://github.com/chromedp/chromedp) and does not need Go, Node.js, or a WebDriver at runtime. If Chrome is not found automatically, set `SESNAP_CHROME_PATH` to the executable path.
+
+### Homebrew (macOS)
 
 ```bash
 brew install xshoji/tap/sesnap --cask
 ```
 
+### Release archives
+
+Download the archive for your OS and architecture from [GitHub Releases](https://github.com/xshoji/sesnap/releases). Extract it and put `sesnap` (or `sesnap.exe` on Windows) on your `PATH`. Archives are available for macOS, Linux, and Windows on x86-64 and ARM64.
 
 ### Build from source
+
+Requires Go 1.26.1 or newer.
 
 ```bash
 git clone https://github.com/xshoji/sesnap.git
@@ -32,26 +28,32 @@ cd sesnap
 go build -ldflags="-s -w" -trimpath -o sesnap .
 ```
 
-Set `SESNAP_CHROME_PATH` to use a specific Chrome executable.
-
-## Usage
+## Quick start
 
 ```bash
-sesnap -u <URL> -o /tmp/screenshot.png [options]
+sesnap -u https://example.com/ -o example.png
 ```
 
-### Options
+This saves a PNG of a 1280 × 860 CSS pixel viewport. Chrome runs headlessly by default. Add `-f` for a full page, or `-q 'main'` to capture the first matching element (`-f` takes precedence if both are set). Add `-b` to show the final URL above the image.
+
+```bash
+sesnap -u https://example.com/ -u https://example.org/ -o sites.png
+```
+
+The output names follow URL order: `sites_001.png` for `example.com`, `sites_002.png` for `example.org`. For signed-in pages, see [Sign in and reuse a profile](#sign-in-and-reuse-a-profile).
+
+## CLI options
 
 | Short | Long | Default | Description |
 |-------|------|---------|-------------|
-| `-u` | `--url` | *(required)* | URL to capture (can be specified multiple times) |
-| `-o` | `--output` | *(required)* | Output file path (auto-numbered with multiple URLs: `_001.png`, `_002.png`, …) |
-| `-q` | `--query` | `""` | CSS selector – screenshot the first matching element |
+| `-u` | `--url` | *(required for CLI capture)* | URL to capture; repeat for multiple URLs |
+| `-o` | `--output` | *(required for CLI capture)* | PNG output path. For multiple URLs, replace the extension with `_001.png`, `_002.png`, etc. |
+| `-q` | `--query` | `""` | Capture the first element matching this CSS selector |
 | `-p` | `--profile` | `""` | Dedicated Chrome user-data directory; created if missing and reused on later runs |
 | `-l` | `--login` | — | Open a login URL in visible Chrome; repeat for multiple URLs. Optional `URL;javascript:CODE` runs when the page opens |
 | `-w` | `--wait` | `3` | Wait seconds after navigation before capturing |
-| `-W` | `--width` | `1280` | Viewport width |
-| `-H` | `--height` | `860` | Viewport height |
+| `-W` | `--width` | `1280` | Viewport width in CSS pixels |
+| `-H` | `--height` | `860` | Viewport height in CSS pixels |
 | `-e` | `--hover` | `""` | Hover over the first element matching the CSS selector before capture |
 | `-c` | `--click` | — | Click the first element matching the CSS selector before capture; repeat to click in order |
 | `-a` | `--wait-for` | `""` | Wait for the first element matching this CSS selector to become visible after clicks, before hover and capture |
@@ -66,35 +68,17 @@ sesnap -u <URL> -o /tmp/screenshot.png [options]
 | `-S` | `--sequential-per-domain` | `false` | Capture URLs with the same hostname sequentially in input order; different hostnames remain parallel |
 | `-t` | `--timeout` | `60` | Timeout seconds per URL, including navigation and interactions |
 | `-m` | `--mcp` | `false` | Run as MCP (Model Context Protocol) server over stdio |
-| `-C` | `--chrome-flag` | `""` | Extra Chrome flag as `key=value` (can be specified multiple times) |
+| `-C` | `--chrome-flag` | — | Extra Chrome flag as `key` or `key=value`, without the leading `--`; repeat for multiple flags |
 
-### Examples
+## Capture recipes
 
 ```bash
-# Viewport screenshot
-sesnap -u="https://www.example.com/" -W=1280 -H=800 -o=/tmp/example.png
-
-# Element screenshot with CSS selector
-sesnap -u="https://news.yahoo.co.jp/" -q="#liveStream" -o="/tmp/livestream.png"
-
-# Full-page screenshot
-sesnap -u="https://www.example.com/" -f -o=/tmp/fullpage.png
-
-# Multiple URLs (parallel capture)
-sesnap -u="https://www.yahoo.co.jp/" -u="https://www.google.com/" -o=/tmp/sites.png
+# Capture an element at 1× scale
+sesnap -u https://example.com/ -q h1 -C device-scale-factor=1.0 -o title.png
 
 # Serialize each hostname to avoid concurrent login redirects
 sesnap -S -j=4 -u="https://example.com/dashboard" \
   -u="https://other.example.org/" -u="https://example.com/settings" -o=/tmp/sites.png
-
-# Log in on both tabs, then press Enter in the terminal to capture
-sesnap -p "$HOME/.sesnap/work" \
-  -l https://example.com/login -l https://other.example.org/login \
-  -u https://example.com/dashboard -u https://other.example.org/settings \
-  -o /tmp/dashboard.png
-
-# Later: omit -l to capture headlessly with the saved session
-sesnap -p "$HOME/.sesnap/work" -u https://example.com/dashboard -o /tmp/dashboard.png
 
 # Custom Chrome flags
 sesnap -u="https://example.com/" -C="lang=ja" -C="disable-extensions" -o=/tmp/example.png
@@ -107,7 +91,7 @@ sesnap -u="https://example.com/" -c=".menu-button" -c=".category" \
 sesnap -u="https://example.com/" -s="select#country" -o=/tmp/select.png
 ```
 
-After navigation, actions run in this order: clicks → wait-for → hover → select expansion → capture.
+After initial navigation, sesnap applies the `-w` delay, then clicks, waits for `-a`, hovers, expands selects, and captures the image. Omitted actions are skipped.
 
 - Repeat `-c` to click in order. Each click waits for visibility, then at least 500ms and any detected navigation. Capture stays in the original tab; new tabs are not followed.
 - For asynchronous updates, use `-a` / `--wait-for` with a selector specific to the desired state. It waits for visibility without cropping. `-w` applies only after initial navigation.
@@ -134,7 +118,7 @@ In viewport mode sesnap scrolls to matches, including ones below the fold. With 
 
 If no text matches or all matches are skipped, no image is written for that URL and a capture error is returned. Other URLs still run.
 
-### MCP Server Mode
+## MCP server
 
 Run `sesnap --mcp` as an [MCP](https://modelcontextprotocol.io) server over stdio. Chrome stays running across requests. Client configuration (e.g. `claude_desktop_config.json`):
 
@@ -142,7 +126,7 @@ Run `sesnap --mcp` as an [MCP](https://modelcontextprotocol.io) server over stdi
 {
   "mcpServers": {
     "sesnap": {
-      "command": "sesnap",
+      "command": "/absolute/path/to/sesnap",
       "args": ["--mcp", "-j", "4"]
     }
   }
@@ -151,8 +135,8 @@ Run `sesnap --mcp` as an [MCP](https://modelcontextprotocol.io) server over stdi
 
 | Tool | Description |
 |------|-------------|
-| `screenshot` | Return base64 images (PNG by default; supports `format: "jpeg"`) |
-| `screenshot_to_file` | Save images and return file paths |
+| `screenshot` | Return base64-encoded images |
+| `screenshot_to_file` | Write images on the server's machine and return their file paths |
 
 Screenshot request example:
 
@@ -160,19 +144,43 @@ Screenshot request example:
 {"urls": ["https://example.com/"], "clicks": [".menu-button", ".menu-item"], "wait_for": "#ready", "address_bar": true}
 ```
 
-`urls` is required and must be nonempty; `screenshot_to_file` also requires `output`. Use either `clicks` or the legacy single `click`, never both. `wait_for` waits for visibility without cropping; `address_bar` shows the URL at capture time.
+Both tools require a nonempty `urls` array and accept these options:
 
-Each URL uses a separate tab. `timeout` defaults to 60 seconds; cancellation stops active and queued captures. Any capture or file-write failure sets `isError: true`, while successful results remain in the response.
+| Parameters | Behavior |
+|------------|----------|
+| `width`, `height`, `scale` | Viewport in CSS pixels (1280 × 860 by default); device scale defaults to `1.0` in MCP and `2.0` in the CLI |
+| `full`, `query` | Full-page or element capture; viewport by default |
+| `wait`, `clicks`, `wait_for`, `hover`, `expand_select` | Same action order as the CLI. `wait` defaults to 3 seconds. Use `clicks` or the legacy single `click`, never both |
+| `address_bar`, `crop_by_text`, `crop_options` | Same behavior as the CLI; the bar appears above the crops |
+| `format`, `quality` | `png` (default) or `jpeg`; JPEG quality is 1–100 (default: 80) |
+| `timeout`, `sequential_per_domain` | Per-URL timeout in seconds (default: 60); hostname grouping is off by default and applies only within a request |
 
-Set `"sequential_per_domain": true` on either screenshot tool to enable the same hostname grouping within that request (default: `false`). Separate MCP requests are not grouped together.
+`screenshot_to_file` also requires `output`. The server sets the extension from `format` and adds `_001`, `_002`, etc. for multiple URLs. For example, `"output": "shot.png", "format": "jpeg"` produces `shot_001.jpeg` and `shot_002.jpeg` for two URLs.
 
-Both screenshot tools accept `crop_by_text` and `crop_options` with the same semantics as the CLI flags. Set `address_bar: true` to keep the bar above the crops.
+Results follow URL order. If any capture or file write fails, the tool sets `isError: true` and still returns successful results. Cancellation stops active and queued captures.
 
-### Chrome Profiles
+To capture signed-in pages, sign in with the CLI first and then add `--profile` and the same absolute profile path to the server's `args`. Stop the CLI run before starting the server.
 
-`-p` now uses a dedicated [Chrome user-data directory](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md) directly. Choose a new or empty directory; sesnap initializes it and reuses it on later runs. Do not pass your everyday Chrome profile or an old cache. `-r` and `SESNAP_CACHE_DIR` are no longer used. Without `-p`, Chrome uses a temporary profile.
+## Sign in and reuse a profile
 
-`-l` opens each login URL in its own tab in visible Chrome. Finish signing in on all tabs, then press Enter after the prompt. You can close the Chrome window before pressing Enter. `-l` requires a terminal and discards input queued before the prompt. sesnap does not detect login success.
+Use `-p` with a new or empty directory to save the session across runs. sesnap uses this dedicated [Chrome user-data directory](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md) directly. Do not point it at your everyday Chrome profile or an old sesnap cache.
+
+```bash
+# Sign in on both tabs, then press Enter at the terminal prompt.
+sesnap -p "$HOME/.sesnap/work" \
+  -l https://example.com/login -l https://other.example.org/login \
+  -u https://example.com/dashboard -u https://other.example.org/settings \
+  -o dashboard.png
+
+# Later, reuse the profile and omit -l.
+sesnap -p "$HOME/.sesnap/work" -u https://example.com/dashboard -o dashboard.png
+```
+
+`-l` opens each login URL in its own visible tab. Wait for sign-in to finish before pressing Enter; sesnap does not detect login success. You can close the window first. `-l` requires an interactive terminal and discards input queued before the prompt.
+
+After Enter, sesnap closes login Chrome if it is still running, then starts capture Chrome with the same profile. Capture is headless unless you pass `-n`. With `-l` but without `-p`, the processes share a temporary profile for this run only. New login profiles start with Chrome session restore enabled; sesnap does not overwrite existing preferences. Cookies can carry over, but tab-local `sessionStorage` does not.
+
+### Run a script before sign-in confirmation
 
 Append `;javascript:CODE` to fill or submit a login form before the Enter prompt. sesnap waits for page load and two animation frames. For a form rendered later, add `;wait-for:CSS` before `;javascript:` to wait for a visible element. Readiness and any returned Promise share the `-t` timeout. A script runs only on the origin named in its `-l` URL; to automate an external identity provider, specify its login URL directly. Only run trusted scripts and keep real passwords off the command line.
 
@@ -182,18 +190,17 @@ sesnap -p "$HOME/.sesnap/work" \
   -u https://example.com/dashboard -o /tmp/dashboard.png
 ```
 
-After Enter, sesnap shuts down login Chrome and starts capture Chrome with the same profile. Capture runs headlessly unless you pass `-n`. Without `-p`, the temporary profile is shared only within this run. Cookies can carry over; tab-local `sessionStorage` does not. `-l` is CLI-only; for MCP, log in first with the CLI and then start the server with the same `-p`. Remove old `-r` arguments and `list_profiles` calls from MCP clients.
+### Profile ownership and locks
 
 Use a private directory owned by your user (`0700` on macOS/Linux). Only one sesnap process may use it at a time. After forced termination, remove its `.sesnap.lock` directory only after confirming sesnap and Chrome have exited. Never delete Chrome's `Singleton*` locks.
 
-### Limitations
+When upgrading from a version that used copied profiles, remove `-r`, `SESNAP_CACHE_DIR`, and any MCP `list_profiles` calls. Sign in again using a new dedicated directory.
 
-- **Full-page screenshot size limit** — Full-page (`-f`) and element (`-q`) screenshots are limited by Chrome's GPU texture size of 16384 physical pixels per axis. With the default scale factor (2.0), this means pages taller or wider than **8192 CSS pixels** will be clipped. At scale factor 1.0, the limit is 16384 CSS pixels.
-- **Element position limit** — Element capture resets scrolling and clips to the expanded viewport. Elements outside its maximum bounds produce an error rather than an image of another region.
+## Limits and troubleshooting
 
-### Tips
-
-- **Icon fonts showing as ✕ marks** — Web fonts (e.g., Font Awesome, Material Icons) may not finish loading within the default wait time. Try increasing `-w` (e.g., `-w 10`).
+- **Image size:** The capture viewport is limited to 16,384 physical pixels per axis. Full-page and element capture can clip content at this limit. At the CLI default of `2.0`, that is 8,192 CSS pixels; at the MCP default of `1.0`, it is 16,384 CSS pixels. Use `-C device-scale-factor=1.0` in the CLI or `scale` in MCP to change it.
+- **Element out of bounds:** Element capture resets scrolling and clips to the expanded viewport. An element that starts outside the capturable area produces an error.
+- **Missing icon fonts:** If web fonts have not loaded, icons may appear as placeholders. Try increasing `-w` (for example, `-w 10`) or MCP `wait`.
 
 ## Development
 
@@ -209,28 +216,25 @@ goreleaser build --snapshot --clean
 
 ```bash
 # Unit tests only (no Chrome required)
-go test -v
+go test -v ./...
 
 # All tests including E2E (Chrome required)
-SESNAP_E2E=1 go test -v
+SESNAP_E2E=1 go test -v ./...
+
+# Linux without a display
+SESNAP_E2E=1 xvfb-run -a go test -v ./...
 ```
 
 ## Release
 
-Pushing a version tag runs the `release` workflow: it tests, builds, publishes
-the GitHub release, and updates the Homebrew cask.
+Pushing a new `vX.Y.Z` tag runs the [release workflow](.github/workflows/release.yml). It runs the tests, publishes the archives to GitHub Releases, and updates the Homebrew cask.
 
 ```bash
-# Release
-v=v0.4.1; git tag "${v}" && git push origin "refs/tags/${v}"
-
-# Move the tag to HEAD and re-run the release
-v=v0.4.1; git tag -f "${v}" && git push -f origin "refs/tags/${v}"
+version=vX.Y.Z # Replace with the next version number.
+git tag "$version" && git push origin "refs/tags/$version"
 ```
 
-Deleting a tag turns its release into a draft. Move the tag instead to keep the
-release and its existing notes while replacing its assets. Checksums change;
-fix an already published version with a new version instead.
+Publish a new version to correct an existing release. Replacing assets under a published tag changes their checksums.
 
 ## License
 
