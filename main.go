@@ -356,7 +356,22 @@ func run(ctx context.Context, confirm func(context.Context, context.Context) err
 		return err
 	}
 	defer unlock()
-	browserCtx, shutdown := newBrowserContext(profileDir)
+	if len(logins) != 0 {
+		if profileDir == "" {
+			profileDir, err = os.MkdirTemp("", "sesnap-login-")
+			if err != nil {
+				return fmt.Errorf("create temporary login profile: %w", err)
+			}
+			defer os.RemoveAll(profileDir)
+		}
+		if err := loginBeforeCapture(ctx, profileDir, logins, params.timeout, confirm); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	browserCtx, shutdown := newBrowserContext(profileDir, captureBrowser)
 	defer shutdown()
 	// Allocate on the root context; cancelling an allocation context kills Chrome.
 	if err := chromedp.Run(browserCtx); err != nil {
@@ -370,11 +385,6 @@ func run(ctx context.Context, confirm func(context.Context, context.Context) err
 		return runMCPServer(ctx, browserCtx, sem)
 	}
 	logSettings(profileDir)
-	if len(logins) != 0 {
-		if err := loginBeforeCapture(ctx, browserCtx, logins, params.timeout, confirm); err != nil {
-			return err
-		}
-	}
 	results := make(chan error, len(urls))
 	for _, group := range params.urlGroups(urls) {
 		go func() {
@@ -468,15 +478,15 @@ func loginScript(login loginPage) chromedp.Action {
 	})
 }
 
-func confirmLogin(ctx, browserCtx context.Context) error {
+func confirmLogin(ctx, _ context.Context) error {
 	if err := flushTerminalInput(os.Stdin); err != nil {
 		return fmt.Errorf("--login requires an interactive terminal: %w", err)
 	}
-	fmt.Fprintln(os.Stderr, "Finish logging in on all Chrome tabs, then press Enter here to start capture.")
-	return readLoginEnter(ctx, browserCtx)
+	fmt.Fprintln(os.Stderr, "Finish signing in, then press Enter here to start capture. You can close the Chrome window first.")
+	return readLoginEnter(ctx)
 }
 
-func readLoginEnter(ctx, browserCtx context.Context) error {
+func readLoginEnter(ctx context.Context) error {
 	input := bufio.NewReader(os.Stdin)
 	entered := make(chan error, 1)
 	go func() {
@@ -486,8 +496,6 @@ func readLoginEnter(ctx, browserCtx context.Context) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-browserCtx.Done():
-		return fmt.Errorf("Chrome closed before login confirmation")
 	case err := <-entered:
 		if err != nil {
 			return fmt.Errorf("could not read Enter confirmation: %w", err)
@@ -496,7 +504,13 @@ func readLoginEnter(ctx, browserCtx context.Context) error {
 	}
 }
 
-func loginBeforeCapture(ctx, browserCtx context.Context, logins []loginPage, timeout time.Duration, confirm func(context.Context, context.Context) error) error {
+func loginBeforeCapture(ctx context.Context, profileDir string, logins []loginPage, timeout time.Duration, confirm func(context.Context, context.Context) error) error {
+	browserCtx, shutdown := newBrowserContext(profileDir, loginBrowser)
+	defer shutdown()
+	if err := chromedp.Run(browserCtx); err != nil {
+		return fmt.Errorf("start login Chrome: %w", err)
+	}
+
 	for i, login := range logins {
 		tab, closeTab := chromedp.NewContext(browserCtx)
 		defer closeTab()
@@ -598,10 +612,17 @@ func prepareProfile(path string) (string, func(), error) {
 	return dir, unlock, nil
 }
 
+type browserMode int
+
+const (
+	captureBrowser browserMode = iota
+	loginBrowser
+)
+
 // newBrowserContext creates a chromedp browser context with the configured options.
 // An empty userDataDir lets chromedp use a temporary profile.
 // Returns the context and a shutdown function that can be called multiple times safely.
-func newBrowserContext(userDataDir string) (context.Context, func()) {
+func newBrowserContext(userDataDir string, mode browserMode) (context.Context, func()) {
 	opts := append(chromedp.DefaultExecAllocatorOptions[:],
 		chromedp.Flag("headless", !*arguments.noHeadless),
 		chromedp.Flag("disable-gpu", true),
@@ -626,11 +647,15 @@ func newBrowserContext(userDataDir string) (context.Context, func()) {
 		opts = append(opts,
 			chromedp.Flag("user-data-dir", userDataDir),
 			chromedp.Flag("restore-last-session", true),
+		)
+	}
+	if userDataDir != "" && *arguments.profileDir != "" {
+		opts = append(opts,
 			chromedp.Flag("use-mock-keychain", false),
 			chromedp.Flag("password-store", "keychain"),
 		)
 	}
-	if len(loginURLs) != 0 {
+	if mode == loginBrowser {
 		opts = append(opts, chromedp.Flag("headless", false))
 	}
 
@@ -650,8 +675,8 @@ func newBrowserContext(userDataDir string) (context.Context, func()) {
 		once.Do(func() {
 			closeCtx, closeCancel := context.WithTimeout(browserCtx, cleanupTimeout)
 			defer closeCancel()
-			if c := chromedp.FromContext(browserCtx); c.Browser != nil {
-				// Quit with the root window open so Chrome can save session cookies.
+			if c := chromedp.FromContext(browserCtx); c.Browser != nil && browserCtx.Err() == nil {
+				// Give Chrome a chance to save session cookies before reusing the profile.
 				if err := chromedp.Cancel(closeCtx); err != nil {
 					log.Printf("graceful browser close failed: %v", err)
 				}
@@ -1336,7 +1361,7 @@ func logSettings(profileDir string) {
 	log.Printf("  expand-select: %s", *arguments.expandSelect)
 	log.Printf("   scale factor: %.1f", deviceScaleFactor)
 	log.Printf("full screenshot: %v", *arguments.fullScreenshot)
-	log.Printf("       headless: %v", !*arguments.noHeadless && len(loginURLs) == 0)
+	log.Printf("       headless: %v", !*arguments.noHeadless)
 	log.Printf("       parallel: %d", *arguments.parallel)
 	log.Printf("   wait seconds: %d", *arguments.waitSeconds)
 	for i, cf := range chromeFlags {

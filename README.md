@@ -61,7 +61,7 @@ sesnap -u <URL> -o /tmp/screenshot.png [options]
 | `-T` | `--crop-by-text` | — | Find rendered HTML text and stack a crop for each match |
 | `-O` | `--crop-options` | — | Semicolon-separated crop options, e.g. `height=200;border=1;highlight=1` |
 | `-d` | `--debug` | `false` | Enable debug mode |
-| `-n` | `--no-headless` | `false` | Disable headless mode (show browser window) |
+| `-n` | `--no-headless` | `false` | Show the capture browser window; login is always visible |
 | `-j` | `--parallel` | `NumCPU` | Max number of parallel tabs for screenshot capture |
 | `-S` | `--sequential-per-domain` | `false` | Capture URLs with the same hostname sequentially in input order; different hostnames remain parallel |
 | `-t` | `--timeout` | `60` | Timeout seconds per URL, including navigation and interactions |
@@ -172,7 +172,7 @@ Both screenshot tools accept `crop_by_text` and `crop_options` with the same sem
 
 `-p` now uses a dedicated [Chrome user-data directory](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md) directly. Choose a new or empty directory; sesnap initializes it and reuses it on later runs. Do not pass your everyday Chrome profile or an old cache. `-r` and `SESNAP_CACHE_DIR` are no longer used. Without `-p`, Chrome uses a temporary profile.
 
-`-l` opens each login URL in its own tab before any `-u` capture starts. Finish signing in on all tabs, then press Enter after the prompt. `-l` requires a terminal and discards input queued before the prompt. sesnap does not detect login success.
+`-l` opens each login URL in its own tab in visible Chrome. Finish signing in on all tabs, then press Enter after the prompt. You can close the Chrome window before pressing Enter. `-l` requires a terminal and discards input queued before the prompt. sesnap does not detect login success.
 
 Append `;javascript:CODE` to fill or submit a login form before the Enter prompt. sesnap waits for page load and two animation frames. For a form rendered later, add `;wait-for:CSS` before `;javascript:` to wait for a visible element. Readiness and any returned Promise share the `-t` timeout. A script runs only on the origin named in its `-l` URL; to automate an external identity provider, specify its login URL directly. Only run trusted scripts and keep real passwords off the command line.
 
@@ -182,7 +182,7 @@ sesnap -p "$HOME/.sesnap/work" \
   -u https://example.com/dashboard -o /tmp/dashboard.png
 ```
 
-After Enter, sesnap closes the login tabs and opens a separate tab for each capture URL. Authentication must use state shared across tabs, such as cookies; `sessionStorage` does not carry over. `-l` is CLI-only; for MCP, log in first with the CLI and then start the server with the same `-p`. Remove old `-r` arguments and `list_profiles` calls from MCP clients.
+After Enter, sesnap shuts down login Chrome and starts capture Chrome with the same profile. Capture runs headlessly unless you pass `-n`. Without `-p`, the temporary profile is shared only within this run. Cookies can carry over; tab-local `sessionStorage` does not. `-l` is CLI-only; for MCP, log in first with the CLI and then start the server with the same `-p`. Remove old `-r` arguments and `list_profiles` calls from MCP clients.
 
 Use a private directory owned by your user (`0700` on macOS/Linux). Only one sesnap process may use it at a time. After forced termination, remove its `.sesnap.lock` directory only after confirming sesnap and Chrome have exited. Never delete Chrome's `Singleton*` locks.
 

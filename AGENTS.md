@@ -18,9 +18,8 @@ Application logic lives in `main.go`; platform files handle the terminal and pro
 
 1. Parse flags (each flag supports both short `-x` and long `--name` forms)
 2. Initialize and lock the dedicated directory if `-p` is specified
-3. Launch a single Chrome process (`NewExecAllocator` → `NewContext`)
-   - In CLI mode, `-l` opens visible login tabs and waits for Enter before capture.
-4. Close login tabs after confirmation and capture URLs in separate tabs.
+3. With `-l`, run visible login Chrome and wait for Enter even if the user closes its window. Wait for Chrome to exit before reusing the profile (temporary if `-p` is absent).
+4. Launch one capture Chrome process and open each capture URL in its own tab. `-n` controls capture visibility, not login visibility.
 5. Each tab: set viewport → navigation commit and parsing → wait → clicks → hover → select expansion → capture
 6. Write PNG files
 7. Shut down Chrome, then release the profile lock

@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -277,7 +279,7 @@ func startTestBrowser(t *testing.T) (context.Context, func()) {
 	const startupTimeout = "websocket url timeout reached"
 
 	for retry := 0; ; retry++ {
-		ctx, shutdown := newBrowserContext("")
+		ctx, shutdown := newBrowserContext("", captureBrowser)
 		err := chromedp.Run(ctx)
 		if err == nil {
 			return ctx, shutdown
@@ -813,6 +815,7 @@ func TestE2E_LoginProfile(t *testing.T) {
 	arguments.sequentialPerDomain = &sequential
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	confirm := func(ctx, _ context.Context) error { return readLoginEnter(ctx) }
 
 	for _, input := range []string{"no newline", "\n"} {
 		reader, writer, err := os.Pipe()
@@ -835,7 +838,7 @@ func TestE2E_LoginProfile(t *testing.T) {
 			document.querySelector("button").click();
 		})()`, other.URL + "/second"}
 		done := make(chan error, 1)
-		go func() { done <- run(ctx, readLoginEnter) }()
+		go func() { done <- run(ctx, confirm) }()
 		for _, want := range []string{"/first", "/second"} {
 			select {
 			case got := <-logins:
@@ -890,7 +893,7 @@ func TestE2E_LoginProfile(t *testing.T) {
 	loginURLs = nil
 	setURLs(srv.URL + "/capture")
 	setOutputPath(filepath.Join(dir, "headless.png"))
-	if err := run(ctx, readLoginEnter); err != nil {
+	if err := run(ctx, confirm); err != nil {
 		t.Fatal(err)
 	}
 	if len(captures) != 3 || !<-captures || !<-captures || !<-captures {
@@ -905,6 +908,117 @@ func TestE2E_LoginProfile(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("capture page did not report its tab session")
 		}
+	}
+}
+
+func TestE2E_LoginClosedTabs(t *testing.T) {
+	skipUnlessE2E(t)
+	const (
+		closeBlank = iota
+		closeWindow
+		quitChrome
+	)
+	for _, tc := range []struct {
+		name       string
+		closeMode  int
+		noHeadless bool
+	}{
+		{name: "blank tab only", closeMode: closeBlank},
+		{name: "whole window", closeMode: closeWindow, noHeadless: true},
+		{name: "Chrome exited", closeMode: quitChrome},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldArgs, oldURLs, oldLogins, oldInput := arguments, urls, loginURLs, os.Stdin
+			t.Cleanup(func() { arguments, urls, loginURLs, os.Stdin = oldArgs, oldURLs, oldLogins, oldInput })
+			capture := make(chan *http.Request, 1)
+			var signIn sync.Once
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/login":
+					// Restored tabs must not reissue the cookie and mask a lost session.
+					signIn.Do(func() { http.SetCookie(w, &http.Cookie{Name: "login", Value: "ok", Path: "/", HttpOnly: true}) })
+				case "/capture":
+					select {
+					case capture <- r:
+					default:
+					}
+				}
+				fmt.Fprint(w, "<html><body>Login fixture</body></html>")
+			}))
+			defer srv.Close()
+			setProfileDir("") // Both Chrome processes must share a temporary profile.
+			output := filepath.Join(t.TempDir(), "capture.png")
+			setOutputPath(output)
+			setURLs(srv.URL + "/capture")
+			loginURL := srv.URL + "/login"
+			loginURLs = stringSlice{loginURL + `;javascript:if (navigator.userAgent.includes("HeadlessChrome")) throw Error("login must be visible")`}
+			wait := 0
+			arguments.waitSeconds, arguments.noHeadless = &wait, &tc.noHeadless
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			defer writer.Close()
+			os.Stdin = reader
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			err = run(ctx, func(ctx, browserCtx context.Context) error {
+				c := chromedp.FromContext(browserCtx)
+				exec := cdp.WithExecutor(ctx, c.Browser)
+				if tc.closeMode == quitChrome {
+					if err := chromedp.Cancel(browserCtx); err != nil {
+						return err
+					}
+				} else {
+					pages, err := target.GetTargets().Do(exec)
+					if err != nil {
+						return err
+					}
+					// Closing the blank tab leaves only the login page in the window.
+					if err := target.CloseTarget(c.Target.TargetID).Do(exec); err != nil {
+						return err
+					}
+					if tc.closeMode == closeWindow {
+						var loginID target.ID
+						for _, info := range pages {
+							if info.URL == loginURL {
+								loginID = info.TargetID
+								break
+							}
+						}
+						if loginID == "" {
+							return errors.New("login tab not found")
+						}
+						if err := target.CloseTarget(loginID).Do(exec); err != nil {
+							return err
+						}
+					}
+				}
+				if _, err := writer.WriteString("\n"); err != nil {
+					return err
+				}
+				return readLoginEnter(ctx)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case req := <-capture:
+				cookie, err := req.Cookie("login")
+				if err != nil || cookie.Value != "ok" {
+					t.Fatalf("capture did not inherit session cookie: %v, %v", cookie, err)
+				}
+				if strings.Contains(req.UserAgent(), "HeadlessChrome") == tc.noHeadless {
+					t.Fatalf("capture Chrome with no-headless=%t: %s", tc.noHeadless, req.UserAgent())
+				}
+			default:
+				t.Fatal("no capture request")
+			}
+			if _, err := os.Stat(output); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
