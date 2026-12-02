@@ -50,7 +50,7 @@ The output names follow URL order: `sites_001.png` for `example.com`, `sites_002
 | `-o` | `--output` | *(required for CLI capture)* | PNG output path. For multiple URLs, replace the extension with `_001.png`, `_002.png`, etc. |
 | `-q` | `--query` | `""` | Capture the first element matching this CSS selector |
 | `-p` | `--profile` | `""` | Dedicated Chrome user-data directory; created if missing and reused on later runs |
-| `-l` | `--login` | — | Open a login URL in visible Chrome; repeat for multiple URLs. Optional `URL;javascript:CODE` runs when the page opens |
+| `-l` | `--login` | — | Open a login URL in visible Chrome; repeat for multiple URLs. Use `URL[;domain:HOST];javascript:CODE` to run a script |
 | `-w` | `--wait` | `3` | Wait seconds after navigation before capturing |
 | `-W` | `--width` | `1280` | Viewport width in CSS pixels |
 | `-H` | `--height` | `860` | Viewport height in CSS pixels |
@@ -182,11 +182,13 @@ After Enter, sesnap closes login Chrome if it is still running, then starts capt
 
 ### Run a script before sign-in confirmation
 
-Append `;javascript:CODE` to fill or submit a login form before the Enter prompt. sesnap waits for page load and two animation frames. For a form rendered later, add `;wait-for:CSS` before `;javascript:` to wait for a visible element. Readiness and any returned Promise share the `-t` timeout. A script runs only on the origin named in its `-l` URL; to automate an external identity provider, specify its login URL directly. Only run trusted scripts and keep real passwords off the command line.
+Append `;javascript:CODE` to fill or submit a login form before the Enter prompt. sesnap waits for page load and two animation frames. Readiness and any returned Promise share the `-t` timeout.
+
+By default, the script runs only on the origin of the `-l` URL. If that URL redirects to an external identity provider, add `;domain:HOST` immediately after the URL. The script then runs only on HTTP(S) pages whose hostname exactly matches `HOST`, regardless of port. Use a hostname without a scheme, port, or wildcard. Only run trusted scripts and keep real passwords off the command line.
 
 ```bash
 sesnap -p "$HOME/.sesnap/work" \
-  -l 'https://example.com/login;wait-for:#sign-in;javascript:document.querySelector("#sign-in").click()' \
+  -l 'https://example.com/login;domain:login.example.net;javascript:document.querySelector("#sign-in").click()' \
   -u https://example.com/dashboard -o /tmp/dashboard.png
 ```
 

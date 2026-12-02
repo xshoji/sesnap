@@ -768,11 +768,9 @@ func TestE2E_LoginProfile(t *testing.T) {
 			}
 			logins <- r.URL.Path
 			if r.URL.Path == "/first" {
-				fmt.Fprint(w, `<html><body><form hidden action="/post-login" method="post">
+				fmt.Fprint(w, `<html><body><form action="/post-login" method="post">
 					<input name="id"><input name="password" type="password"><button>Sign in</button>
-				</form><script>window.addEventListener("load", () => setTimeout(() => {
-					document.querySelector("form").hidden = false;
-				}, 500));</script></body></html>`)
+				</form></body></html>`)
 				return
 			}
 		case "/post-login":
@@ -828,9 +826,8 @@ func TestE2E_LoginProfile(t *testing.T) {
 		output := filepath.Join(dir, "interactive.png")
 		setOutputPath(output)
 		// Multiple statements and a delayed Promise distinguish parsing and waiting failures.
-		loginURLs = stringSlice{srv.URL + `/first;wait-for:form;javascript:(async () => {
+		loginURLs = stringSlice{srv.URL + `/first;javascript:(async () => {
 			if (location.pathname !== "/first") throw Error("wrong tab");
-			if (!document.querySelector("form").checkVisibility()) throw Error("form not visible");
 			await Promise.resolve();
 			sessionStorage.setItem("login", "same-tab");
 			document.querySelector("[name=id]").value = "test-user";
@@ -1022,27 +1019,48 @@ func TestE2E_LoginClosedTabs(t *testing.T) {
 	}
 }
 
+func TestLoginDomainValidation(t *testing.T) {
+	for _, domain := range []string{"", "*.example.com", "https://example.com", "example.com:443", "example.com;domain:other.example"} {
+		_, err := parseLogin("https://example.com/login;domain:" + domain + ";javascript:void 0")
+		if err == nil || !strings.Contains(err.Error(), "domain must be a hostname") {
+			t.Errorf("domain %q: %v", domain, err)
+		}
+	}
+}
+
 func TestE2E_LoginScriptOrigin(t *testing.T) {
 	skipUnlessE2E(t)
 	landed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "<html><body>Redirect destination</body></html>")
+		fmt.Fprint(w, `<html><body><form id="sign-in">Redirect destination</form></body></html>`)
 	}))
 	defer landed.Close()
+	destination := strings.Replace(landed.URL, "127.0.0.1", "localhost", 1)
 	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, landed.URL, http.StatusFound)
+		http.Redirect(w, r, destination, http.StatusFound)
 	}))
 	defer start.Close()
 	ctx, closeBrowser := startTestBrowser(t)
 	defer closeBrowser()
-	tab, closeTab := chromedp.NewContext(ctx)
-	defer closeTab()
-	err := openLoginTab(tab, closeTab, loginPage{url: start.URL, origin: start.URL,
-		script: `document.title = "script ran"`}, navigationTimeout)
-	if err == nil || !strings.Contains(err.Error(), "origin mismatch") {
-		t.Fatalf("cross-origin redirect: %v", err)
-	}
-	var title string
-	if err := chromedp.Run(tab, chromedp.Title(&title)); err != nil || title != "" {
-		t.Fatalf("redirect destination title = %q, error = %v", title, err)
+	for _, tc := range []struct{ name, option, wantErr, wantTitle string }{
+		{"default", "", "origin mismatch", ""},
+		{"other host", ";domain:host", "domain mismatch", ""},
+		{"allowed host", ";domain:LOCALHOST", "", "script ran"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			login, err := parseLogin(start.URL + tc.option + `;javascript:if (!document.querySelector('#sign-in')) throw Error('wrong page'); document.title = "script ran";`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tab, closeTab := chromedp.NewContext(ctx)
+			defer closeTab()
+			err = openLoginTab(tab, closeTab, login, navigationTimeout)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("cross-origin redirect error = %v, want %q", err, tc.wantErr)
+			}
+			var title string
+			if err := chromedp.Run(tab, chromedp.Title(&title)); err != nil || title != tc.wantTitle {
+				t.Fatalf("redirect destination title = %q, want %q; error = %v", title, tc.wantTitle, err)
+			}
+		})
 	}
 }

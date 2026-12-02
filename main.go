@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -68,9 +69,11 @@ const (
 	clickDelay                 = 500 * time.Millisecond
 	maxWaitSeconds             = int64(math.MaxInt64 / int64(time.Second))
 	loginScriptSeparator       = ";javascript:"
+	loginDomainSeparator       = ";domain:"
 )
 
 var (
+	loginHostname      = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$`)
 	commandDescription = "A fast, multi-page screenshot tool that requires only Chrome. Use -p for a dedicated profile and -l for manual login before capture.\n  Device scale factor can be changed via -C \"device-scale-factor=1.0\" (default: 2.0 Retina).\n  Custom DNS resolution via -C \"host-resolver-rules=MAP example.com 127.0.0.1\"."
 	urls               stringSlice
 	loginURLs          stringSlice
@@ -268,7 +271,7 @@ func (p captureParams) validate() error {
 
 func init() {
 	defineFlagSlice("u", "url", Req+"URL (can be specified multiple times, e.g. -u \"https://xxxx/\" -u \"https://yyyy/\")", &urls)
-	defineFlagSlice("l", "login", "Open a login URL; repeat for multiple URLs. Optional URL;javascript:CODE runs when the page opens. Press Enter to capture", &loginURLs)
+	defineFlagSlice("l", "login", "Open a login URL; repeat for multiple URLs. Use URL[;domain:HOST];javascript:CODE to run a script. Press Enter to capture", &loginURLs)
 	defineFlagSlice("C", "chrome-flag", "Extra Chrome flag as key=value (can be specified multiple times, e.g. -C \"lang=ja\" -C \"disable-extensions\").", &chromeFlags)
 	defineFlagSlice("c", "click", "Click the first matching element before capture; repeat to click selectors in order (e.g. -c .menu-button -c .menu-item)", &clickSelectors)
 	flag.Usage = customUsage(commandDescription)
@@ -318,23 +321,11 @@ func run(ctx context.Context, confirm func(context.Context, context.Context) err
 	}
 	logins := make([]loginPage, len(loginURLs))
 	for i, raw := range loginURLs {
-		address, script, hasScript := strings.Cut(raw, loginScriptSeparator)
-		var selector string
-		if hasScript {
-			var hasSelector bool
-			address, selector, hasSelector = strings.Cut(address, ";wait-for:")
-			if hasSelector && strings.TrimSpace(selector) == "" {
-				return fmt.Errorf("login wait-for %d must not be empty", i+1)
-			}
+		login, err := parseLogin(raw)
+		if err != nil {
+			return fmt.Errorf("login %d: %w", i+1, err)
 		}
-		origin := urlOrigin(address)
-		if origin == "" {
-			return fmt.Errorf("login URL %d must be an absolute HTTP(S) URL", i+1)
-		}
-		if hasScript && strings.TrimSpace(script) == "" {
-			return fmt.Errorf("login script %d must not be empty", i+1)
-		}
-		logins[i] = loginPage{url: address, origin: origin, selector: selector, script: script}
+		logins[i] = login
 	}
 	if !*arguments.mcpMode {
 		if len(urls) == 0 || strings.TrimSpace(*arguments.outputPath) == "" {
@@ -412,10 +403,31 @@ func run(ctx context.Context, confirm func(context.Context, context.Context) err
 }
 
 type loginPage struct {
-	url      string
-	origin   string
-	selector string
-	script   string
+	url    string
+	origin string
+	domain string
+	script string
+}
+
+func parseLogin(raw string) (loginPage, error) {
+	address, script, hasScript := strings.Cut(raw, loginScriptSeparator)
+	login := loginPage{script: script}
+	if hasScript {
+		var hasDomain bool
+		address, login.domain, hasDomain = strings.Cut(address, loginDomainSeparator)
+		login.domain = strings.ToLower(login.domain)
+		if hasDomain && !loginHostname.MatchString(login.domain) {
+			return loginPage{}, fmt.Errorf("domain must be a hostname without a scheme, port, or wildcard")
+		}
+		if strings.TrimSpace(script) == "" {
+			return loginPage{}, fmt.Errorf("script must not be empty")
+		}
+	}
+	login.url, login.origin = address, urlOrigin(address)
+	if login.origin == "" {
+		return loginPage{}, fmt.Errorf("URL must be an absolute HTTP(S) URL")
+	}
+	return login, nil
 }
 
 func urlOrigin(raw string) string {
@@ -453,26 +465,28 @@ func openLoginTab(tab context.Context, closeTab context.CancelFunc, login loginP
 
 func loginScript(login loginPage) chromedp.Action {
 	origin, _ := json.Marshal(login.origin)
-	selector, _ := json.Marshal(login.selector)
+	domain, _ := json.Marshal(login.domain)
 	script, _ := json.Marshal(login.script)
 	// Check and execute in the same document, including after asynchronous waits.
 	expression := fmt.Sprintf(`(async () => {
-		if (window.location.origin !== %s) throw new Error("login script origin mismatch");
+		const domain = %s;
+		const checkLocation = () => {
+			const {hostname, protocol, origin} = window.location;
+			if (domain) {
+				if ((protocol !== "http:" && protocol !== "https:") || hostname !== domain)
+					throw new Error("login script domain mismatch");
+			} else if (origin !== %s) {
+				throw new Error("login script origin mismatch");
+			}
+		};
+		checkLocation();
 		if (document.readyState !== "complete") {
 			await new Promise(resolve => window.addEventListener("load", resolve, {once: true}));
 		}
-		const selector = %s;
-		if (selector) {
-			for (;;) {
-				const node = document.querySelector(selector);
-				if (node && node.checkVisibility({visibilityProperty: true, opacityProperty: true})) break;
-				await new Promise(requestAnimationFrame);
-			}
-		}
 		await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-		if (window.location.origin !== %s) throw new Error("login script origin mismatch");
+		checkLocation();
 		await (0, eval)(%s);
-	})()`, origin, selector, origin, script)
+	})()`, domain, origin, script)
 	return chromedp.Evaluate(expression, nil, func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams {
 		return p.WithAwaitPromise(true)
 	})
